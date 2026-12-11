@@ -2,22 +2,44 @@
  * Physical delivery-address validation (user + courier APIs).
  * Used by address controller on create / update when payload touches non-meta fields.
  *
+ * Customer form (system-wide):
+ *   addressLine1* = House No. / Flat No. / Building Name
+ *   addressLine2* = Street / Road / Colony / Area / Village
+ *   landmark optional; city / state / pincode required
+ *
+ * Legacy structured fields (houseNumber, building, floor, area) stay optional so
+ * existing DB rows and admin structured edits keep working. No migration.
+ *
+ * Soft prefill on save: if addressLine2 is empty but area is present, area is copied
+ * into addressLine2 before the required check (admin / legacy edit safety).
+ *
  * Shiprocket / Shipmozo compose street as:
  *   line1 = houseNumber, building, floor, addressLine1
  *   line2 = addressLine2, area, landmark
  * Shiprocket rejects when len(line1) + len(line2) > 190.
- * We enforce the same combined cap at save time (customer + admin) so Ship Now cannot fail later.
  *
  * Consignee / billing name has a separate courier-safe cap (fullName).
  */
 
-const MIN_ADDRESS_LINE1_LEN = 10;
+/** Minimum meaningful length for a single address line (house/flat can be short). */
+const MIN_ADDRESS_LINE_FIELD_LEN = 3;
+/** Combined addressLine1 + addressLine2 (no spaces) must reach this for courier quality. */
+const MIN_COMBINED_ADDRESS_LINES_LEN = 10;
+/** @deprecated use MIN_ADDRESS_LINE_FIELD_LEN / MIN_COMBINED_ADDRESS_LINES_LEN — kept for exports. */
+const MIN_ADDRESS_LINE1_LEN = MIN_COMBINED_ADDRESS_LINES_LEN;
 /** Per stored addressLine field (form fields); courier combined cap is stricter. */
 const MAX_ADDRESS_LINE_LEN = 200;
-/** Courier-documented floor — line1 min length already exceeds this when non-empty line2 allowed. */
+/** Courier-documented floor — kept for exports / older callers. */
 const MIN_COMBINED_STREET_CHARS = 3;
 /** Shiprocket billing_address + billing_address_2 combined character limit. */
 const MAX_COURIER_COMBINED_STREET_CHARS = 190;
+/** Legacy optional structured fields — empty values must not wipe existing DB data on update. */
+const LEGACY_OPTIONAL_ADDRESS_FIELDS = Object.freeze([
+  'houseNumber',
+  'building',
+  'floor',
+  'area'
+]);
 /**
  * Recipient name for courier APIs (Shipmozo consignee_name / Shiprocket billing_customer_name).
  * Shipmozo rejects names longer than 50 characters ("may not be greater than 50").
@@ -159,38 +181,92 @@ function validateStreetLines(line1Raw, line2Raw) {
     return {
       ok: false,
       code: 'ADDRESS_LINE1_REQUIRED',
-      message: 'Address line 1 is required. Include street name, building, or road details.'
+      message: 'Address Line 1 is required (House No. / Flat No. / Building Name).'
     };
   }
-  if (line1.length < MIN_ADDRESS_LINE1_LEN) {
+  if (line1.length < MIN_ADDRESS_LINE_FIELD_LEN) {
     return {
       ok: false,
       code: 'ADDRESS_LINE1_TOO_SHORT',
-      message: `Address line 1 must be at least ${MIN_ADDRESS_LINE1_LEN} characters (not just flat number or landmark).`
+      message: `Address Line 1 must be at least ${MIN_ADDRESS_LINE_FIELD_LEN} characters.`
     };
   }
   if (line1.length > MAX_ADDRESS_LINE_LEN) {
     return {
       ok: false,
       code: 'ADDRESS_LINE1_TOO_LONG',
-      message: `Address line 1 must be at most ${MAX_ADDRESS_LINE_LEN} characters.`
+      message: `Address Line 1 must be at most ${MAX_ADDRESS_LINE_LEN} characters.`
+    };
+  }
+  if (!line2) {
+    return {
+      ok: false,
+      code: 'ADDRESS_LINE2_REQUIRED',
+      message: 'Address Line 2 is required (Street / Road / Colony / Area / Village).'
+    };
+  }
+  if (line2.length < MIN_ADDRESS_LINE_FIELD_LEN) {
+    return {
+      ok: false,
+      code: 'ADDRESS_LINE2_TOO_SHORT',
+      message: `Address Line 2 must be at least ${MIN_ADDRESS_LINE_FIELD_LEN} characters.`
     };
   }
   if (line2.length > MAX_ADDRESS_LINE_LEN) {
     return {
       ok: false,
       code: 'ADDRESS_LINE2_TOO_LONG',
-      message: `Address line 2 must be at most ${MAX_ADDRESS_LINE_LEN} characters.`
+      message: `Address Line 2 must be at most ${MAX_ADDRESS_LINE_LEN} characters.`
     };
   }
-  if (combinedNoSpace.length < MIN_COMBINED_STREET_CHARS) {
+  if (combinedNoSpace.length < MIN_COMBINED_ADDRESS_LINES_LEN) {
     return {
       ok: false,
       code: 'ADDRESS_STREET_TOO_SHORT',
-      message: 'Street address is too short for courier systems.'
+      message: `Please enter complete address details (at least ${MIN_COMBINED_ADDRESS_LINES_LEN} characters across Address Line 1 and 2).`
     };
   }
   return { ok: true, line1, line2 };
+}
+
+/**
+ * If Line 2 is empty but legacy `area` exists, copy area → addressLine2.
+ * Used so admin/legacy edits satisfy system-wide Line 2 mandatory without wiping old rows.
+ *
+ * @param {object} body
+ * @returns {{ addressLine1: string, addressLine2: string, area: string, prefilledLine2FromArea: boolean }}
+ */
+function applyAddressLine2PrefillFromArea(body = {}) {
+  const area = trimStr(body.area);
+  let addressLine2 = trimStr(body.addressLine2);
+  let prefilledLine2FromArea = false;
+  if (!addressLine2 && area) {
+    addressLine2 = area;
+    prefilledLine2FromArea = true;
+  }
+  return {
+    addressLine1: trimStr(body.addressLine1),
+    addressLine2,
+    area,
+    prefilledLine2FromArea
+  };
+}
+
+/**
+ * Strip empty legacy optional fields from an update payload so existing DB values are preserved.
+ * @param {object} updates
+ * @returns {object} same object (mutated) for convenience
+ */
+function stripEmptyLegacyAddressFields(updates) {
+  if (!updates || typeof updates !== 'object') return updates;
+  for (const key of LEGACY_OPTIONAL_ADDRESS_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(updates, key)) continue;
+    const v = updates[key];
+    if (v === null || v === undefined || (typeof v === 'string' && !String(v).trim())) {
+      delete updates[key];
+    }
+  }
+  return updates;
 }
 
 /**
@@ -208,12 +284,15 @@ function validatePhysicalAddressForSave(body) {
   const houseNumber = trimStr(body.houseNumber);
   const building = trimStr(body.building);
   const floor = trimStr(body.floor);
-  const area = trimStr(body.area);
   const landmark = trimStr(body.landmark);
   const city = trimStr(body.city);
   const state = trimStr(body.state);
   const postalCode = trimStr(body.postalCode);
   const country = trimStr(body.country) || 'India';
+
+  // System-wide Line 2 mandatory + legacy area→Line2 soft prefill (no DB migration).
+  const prefilled = applyAddressLine2PrefillFromArea(body);
+  const area = prefilled.area;
 
   let fullName = fullNameRaw;
   if (!fullNameRaw) {
@@ -235,9 +314,8 @@ function validatePhysicalAddressForSave(body) {
   } else if (phoneDigits.length !== 10) {
     errors.push({ field: 'phone', code: 'INVALID_PHONE', message: 'Phone must be a 10-digit Indian mobile number.' });
   }
-  if (!houseNumber) {
-    errors.push({ field: 'houseNumber', code: 'REQUIRED', message: 'House / flat / building number is required.' });
-  } else if (houseNumber.length > 80) {
+  // houseNumber / building / floor / area are optional (new customer form folds them into Line 1 / 2).
+  if (houseNumber && houseNumber.length > 80) {
     errors.push({ field: 'houseNumber', code: 'TOO_LONG', message: 'House / flat number is too long.' });
   }
   if (building && building.length > 150) {
@@ -246,11 +324,7 @@ function validatePhysicalAddressForSave(body) {
   if (floor && floor.length > 80) {
     errors.push({ field: 'floor', code: 'TOO_LONG', message: 'Floor details are too long.' });
   }
-  if (!area) {
-    errors.push({ field: 'area', code: 'REQUIRED', message: 'Area / locality is required.' });
-  } else if (area.length < 2) {
-    errors.push({ field: 'area', code: 'TOO_SHORT', message: 'Area / locality must be at least 2 characters.' });
-  } else if (area.length > 120) {
+  if (area && area.length > 120) {
     errors.push({ field: 'area', code: 'TOO_LONG', message: 'Area / locality is too long.' });
   }
   if (landmark && landmark.length > 150) {
@@ -268,13 +342,29 @@ function validatePhysicalAddressForSave(body) {
     errors.push({ field: 'postalCode', code: 'INVALID_PINCODE', message: 'Postal code must be exactly 6 digits.' });
   }
 
-  const street = validateStreetLines(body.addressLine1, body.addressLine2);
+  const street = validateStreetLines(prefilled.addressLine1, prefilled.addressLine2);
   if (!street.ok) {
-    errors.push({ field: 'addressLine1', code: street.code, message: street.message });
+    const streetField =
+      street.code === 'ADDRESS_LINE2_REQUIRED' ||
+      street.code === 'ADDRESS_LINE2_TOO_SHORT' ||
+      street.code === 'ADDRESS_LINE2_TOO_LONG'
+        ? 'addressLine2'
+        : 'addressLine1';
+    errors.push({ field: streetField, code: street.code, message: street.message });
   }
 
   // Courier combined street (Shiprocket / Shipmozo) — only if base street fields parsed OK
-  if (street.ok && !errors.some((e) => e.field === 'houseNumber' || e.field === 'area' || e.field === 'landmark')) {
+  if (
+    street.ok &&
+    !errors.some(
+      (e) =>
+        e.field === 'addressLine1' ||
+        e.field === 'addressLine2' ||
+        e.field === 'landmark' ||
+        e.field === 'houseNumber' ||
+        e.field === 'area'
+    )
+  ) {
     const courier = validateCourierComposedStreet({
       houseNumber,
       building,
@@ -342,15 +432,20 @@ function shouldRunFullAddressValidation(keys) {
 
 module.exports = {
   MIN_ADDRESS_LINE1_LEN,
+  MIN_ADDRESS_LINE_FIELD_LEN,
+  MIN_COMBINED_ADDRESS_LINES_LEN,
   MAX_ADDRESS_LINE_LEN,
   MIN_COMBINED_STREET_CHARS,
   MAX_COURIER_COMBINED_STREET_CHARS,
   MAX_FULL_NAME_LEN,
   MAX_FULL_NAME_WORDS,
   MAX_COURIER_CONSIGNEE_NAME_LEN,
+  LEGACY_OPTIONAL_ADDRESS_FIELDS,
   buildCourierStreetLines,
   validateCourierComposedStreet,
   validateStreetLines,
+  applyAddressLine2PrefillFromArea,
+  stripEmptyLegacyAddressFields,
   validatePersonFullName,
   validatePhysicalAddressForSave,
   shouldRunFullAddressValidation,

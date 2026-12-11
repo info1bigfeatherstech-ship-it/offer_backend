@@ -3,6 +3,7 @@ const Coupon = require('../models/Coupon');
 const Order = require('../models/Order');
 const { evaluateCartForCheckout, couponUserEligible } = require('../services/checkoutComputation.service');
 const { findCartForStorefront } = require('../services/cartStorefront.service');
+const { isReferralCodeFormat } = require('../services/referral.service');
 
 const roundMoney2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const FIRST_ORDER_COUPON_CODE = 'WELC01';
@@ -47,6 +48,16 @@ const createCoupon = async (req, res) => {
             expiryDate,
             isActive
         } = req.body;
+
+        // Reject codes matching referral code format (RF-xxx)
+        if (isReferralCodeFormat(code)) {
+            return couponError(
+                res,
+                400,
+                'COUPON_CODE_RESERVED_FOR_REFERRAL',
+                'Codes matching RF-xxx are reserved for customer referral codes and cannot be used as coupon codes'
+            );
+        }
 
         // Check if coupon code already exists
         const existingCoupon = await Coupon.findOne({ code: code.toUpperCase() });
@@ -161,9 +172,17 @@ const updateCoupon = async (req, res) => {
         const { id } = req.params;
         const updates = req.body;
 
-        // Don't allow code change if already exists
+        // Don't allow code change if already exists or matches referral format (RF-xxx)
         if (updates.code) {
             updates.code = updates.code.toUpperCase();
+            if (isReferralCodeFormat(updates.code)) {
+                return couponError(
+                    res,
+                    400,
+                    'COUPON_CODE_RESERVED_FOR_REFERRAL',
+                    'Codes matching RF-xxx are reserved for customer referral codes and cannot be used as coupon codes'
+                );
+            }
             const existing = await Coupon.findOne({ 
                 code: updates.code, 
                 _id: { $ne: id } 
@@ -277,6 +296,15 @@ const validateCoupon = async (req, res) => {
 
         if (!couponCode) {
             return couponError(res, 400, 'COUPON_CODE_REQUIRED', 'Coupon code is required');
+        }
+
+        if (isReferralCodeFormat(couponCode)) {
+            return couponError(
+                res,
+                400,
+                'CODE_IS_REFERRAL',
+                'This is a customer referral code. Please apply it as a referral code instead of a coupon.'
+            );
         }
 
         let effectiveSubtotal = Number(subtotal);

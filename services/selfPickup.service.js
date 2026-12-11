@@ -322,6 +322,12 @@ async function markOrderSelfPickup({ order, adminUserId = null, note = '' } = {}
   await working.save();
   await evaluateAndPersistShipmentOps(working, { source: 'admin_self_pickup' });
 
+  const orderLoyaltyReferralLifecycle = require('./orderLoyaltyReferralLifecycle.service');
+  await orderLoyaltyReferralLifecycle.onOrderDelivered(working, {
+    trigger: 'admin_self_pickup',
+    persistOrder: true
+  });
+
   const fresh = await Order.findOne({ orderId: working.orderId });
   logger.info('[selfPickup] marked', {
     orderId: working.orderId,

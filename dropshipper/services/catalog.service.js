@@ -16,10 +16,54 @@ const {
 } = require('../utils/dropshipperCatalogSerialize');
 
 const LIST_SELECT =
-  'name slug title description brand category variants.productCode variants.sku variants.title variants.description variants.attributes variants.images variants.dropship variants.price.dropshipBase variants.price.base variants.price.sale variants.channelVisibility variants.inventory variants.isActive hsnCode gstRate isFragile channelStatus.dropship updatedAt';
+  'name slug title description brand category variants.productCode variants.sku variants.title variants.description variants.attributes variants.images variants.dropship variants.price.dropshipBase variants.price.base variants.price.sale variants.channelVisibility variants.inventory variants.isActive hsnCode gstRate isFragile channelStatus.dropship updatedAt createdAt';
 
 const DETAIL_SELECT =
   'name slug title description brand category shipping variants hsnCode gstRate isFragile channelStatus.dropship updatedAt createdAt';
+
+/** Dropship catalogs are typically small; scan then sort in-memory for correct price/margin order. */
+const CATALOG_SORT_SCAN_CAP = 2000;
+
+/**
+ * Sort serialized product cards. Mongo nested `variants.price` sort is unreliable
+ * for multi-variant products — we sort by card-level dropshipPriceMin / bestMargin.
+ */
+function sortCatalogProducts(products, sort) {
+  const list = Array.isArray(products) ? products.slice() : [];
+  const key = String(sort || 'newest').trim();
+
+  const timeMs = (p) => {
+    const t = Date.parse(p?.createdAt || p?.updatedAt || 0);
+    return Number.isFinite(t) ? t : 0;
+  };
+  const price = (p) => Number(p?.dropshipPriceMin ?? p?.dropshipPrice ?? 0) || 0;
+  const margin = (p) => {
+    if (Number.isFinite(Number(p?.bestMargin))) return Number(p.bestMargin);
+    const retail = Number(p?.suggestedRetailPrice ?? 0) || 0;
+    return Math.max(0, retail - price(p));
+  };
+  const nameOf = (p) => String(p?.name || p?.title || '').toLowerCase();
+
+  switch (key) {
+    case 'price_asc':
+      list.sort((a, b) => price(a) - price(b) || nameOf(a).localeCompare(nameOf(b)));
+      break;
+    case 'price_desc':
+      list.sort((a, b) => price(b) - price(a) || nameOf(a).localeCompare(nameOf(b)));
+      break;
+    case 'margin_desc':
+      list.sort((a, b) => margin(b) - margin(a) || price(a) - price(b));
+      break;
+    case 'name_asc':
+      list.sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+      break;
+    case 'newest':
+    default:
+      list.sort((a, b) => timeMs(b) - timeMs(a) || nameOf(a).localeCompare(nameOf(b)));
+      break;
+  }
+  return list;
+}
 
 function escapeRegex(value) {
   return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -92,36 +136,32 @@ async function listCatalogProducts({
 
   const filter = buildListFilter({ q, categoryId, inStockOnly });
 
-  let sortSpec = { updatedAt: -1 };
-  if (sort === 'name_asc') sortSpec = { name: 1 };
-  else if (sort === 'price_asc') sortSpec = { 'variants.price.dropshipBase': 1 };
-  else if (sort === 'price_desc') sortSpec = { 'variants.price.dropshipBase': -1 };
-  else sortSpec = { updatedAt: -1 };
+  // Load matching dropship products, serialize (drops non-listed), then sort + paginate.
+  // Nested Mongo sorts on variants.price are not trustworthy for multi-variant cards.
+  const docs = await Product.find(filter)
+    .select(LIST_SELECT)
+    .populate('category', 'name slug')
+    .limit(CATALOG_SORT_SCAN_CAP)
+    .lean();
 
-  const [total, docs] = await Promise.all([
-    Product.countDocuments(filter),
-    Product.find(filter)
-      .select(LIST_SELECT)
-      .populate('category', 'name slug')
-      .sort(sortSpec)
-      .skip(skip)
-      .limit(limitNumber)
-      .lean()
-  ]);
-
-  const products = docs
+  let products = docs
     .map((doc) => serializeDropshipperProductCard(doc))
     .filter(Boolean);
 
-  // In-memory stock filter on serialized variants if needed (elemMatch already applied)
+  products = sortCatalogProducts(products, sort);
+
+  const total = products.length;
+  const pageSlice = products.slice(skip, skip + limitNumber);
+
   return {
-    products,
+    products: pageSlice,
     pagination: {
       page: pageNumber,
       limit: limitNumber,
       total,
       totalPages: Math.ceil(total / limitNumber) || 0,
-      returned: products.length
+      returned: pageSlice.length,
+      sort: String(sort || 'newest')
     }
   };
 }

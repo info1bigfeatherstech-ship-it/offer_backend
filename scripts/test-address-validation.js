@@ -186,12 +186,76 @@ function testFullNamePersonRules() {
   assert.strictEqual(saveOk.data.fullName, 'Ravi Kumar');
 }
 
+function testNewCustomerFormWithoutLegacyFields() {
+  const res = validatePhysicalAddressForSave({
+    fullName: 'Ravi Kumar',
+    phone: '9876543210',
+    houseNumber: '',
+    building: '',
+    floor: '',
+    area: '',
+    addressLine1: '12A Tower 5',
+    addressLine2: 'Vinod Puri Vijay Enclave',
+    landmark: 'Near Metro',
+    city: 'South West Delhi',
+    state: 'Delhi',
+    postalCode: '110045',
+    country: 'India'
+  });
+  assert.strictEqual(res.ok, true, res.message);
+  assert.strictEqual(res.data.houseNumber, '');
+  assert.strictEqual(res.data.area, '');
+  assert.strictEqual(res.data.addressLine1, '12A Tower 5');
+  assert.strictEqual(res.data.addressLine2, 'Vinod Puri Vijay Enclave');
+}
+
+function testAddressLine2RequiredSystemWide() {
+  const missing = validatePhysicalAddressForSave(
+    baseAddr({ addressLine2: '', area: '' })
+  );
+  assert.strictEqual(missing.ok, false);
+  assert.ok(
+    missing.errors.some((e) => e.code === 'ADDRESS_LINE2_REQUIRED'),
+    'expected ADDRESS_LINE2_REQUIRED when line2 and area both empty'
+  );
+}
+
+function testAreaPrefillsAddressLine2() {
+  const res = validatePhysicalAddressForSave(
+    baseAddr({ addressLine2: '', area: 'Andheri East' })
+  );
+  assert.strictEqual(res.ok, true, res.message);
+  assert.strictEqual(res.data.addressLine2, 'Andheri East');
+}
+
+function testStripEmptyLegacyAddressFields() {
+  const { stripEmptyLegacyAddressFields } = require('../utils/addressValidation');
+  const updates = {
+    city: 'Mumbai',
+    houseNumber: '',
+    area: null,
+    building: '  ',
+    floor: '4',
+    addressLine2: 'MG Road'
+  };
+  stripEmptyLegacyAddressFields(updates);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(updates, 'houseNumber'), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(updates, 'area'), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(updates, 'building'), false);
+  assert.strictEqual(updates.floor, '4');
+  assert.strictEqual(updates.city, 'Mumbai');
+}
+
 function run() {
   testComposeMatchesShiprocketShape();
   testRejectLongAddressOnSave();
   testAcceptReasonableAddress();
   testFullNameShipmozoCap();
   testFullNamePersonRules();
+  testNewCustomerFormWithoutLegacyFields();
+  testAddressLine2RequiredSystemWide();
+  testAreaPrefillsAddressLine2();
+  testStripEmptyLegacyAddressFields();
   console.log('All address validation tests passed.');
 }
 

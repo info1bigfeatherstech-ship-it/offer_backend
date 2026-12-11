@@ -210,6 +210,12 @@ async function applyRtoRefundEntryToOrder(order, refundEntity, adminUserId, calc
   });
 
   await order.save();
+
+  const orderLoyaltyReferralLifecycle = require('../services/orderLoyaltyReferralLifecycle.service');
+  await orderLoyaltyReferralLifecycle.onOrderRtoOrReturnOrFullRefund(order, {
+    trigger: 'admin_rto_refund',
+    persistOrder: true
+  });
 }
 
 function buildRtoSectionMatch(section) {

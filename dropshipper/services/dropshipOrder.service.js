@@ -35,11 +35,14 @@ const {
   normalizeProductCode
 } = require('../utils/dropshipCatalog');
 const { checkServiceability } = require('./serviceability.service');
+const dropshipCustomerService = require('./dropshipCustomer.service');
 
 const DROPSHIP_STOREFRONT = 'dropship';
 const MAX_LINES = 30;
 const MAX_QTY_PER_LINE = 99;
 const MAX_REF_LEN = 64;
+const MAX_PRODUCT_NAME_LEN = 200;
+const MAX_THUMBNAIL_URL_LEN = 500;
 
 function createError(statusCode, code, message, details = null) {
   const err = new Error(message);
@@ -47,6 +50,31 @@ function createError(statusCode, code, message, details = null) {
   err.code = code;
   if (details) err.details = details;
   return err;
+}
+
+/**
+ * Lean display snapshot for order items — name + one thumbnail URL only.
+ * Caps lengths so payloads cannot bloat the orders collection.
+ */
+function resolveItemDisplaySnapshot(product, variant) {
+  const productName =
+    String(product?.name || product?.title || variant?.title || '')
+      .trim()
+      .slice(0, MAX_PRODUCT_NAME_LEN) || null;
+
+  let thumbnail = null;
+  const variantImages = Array.isArray(variant?.images) ? variant.images : [];
+  if (variantImages.length) {
+    const sorted = variantImages
+      .slice()
+      .sort((a, b) => (Number(a?.order) || 0) - (Number(b?.order) || 0));
+    const url = sorted.find((img) => img && String(img.url || '').trim())?.url;
+    if (url) {
+      thumbnail = String(url).trim().slice(0, MAX_THUMBNAIL_URL_LEN) || null;
+    }
+  }
+
+  return { productName, thumbnail };
 }
 
 function getRazorpayClient() {
@@ -190,10 +218,14 @@ async function resolveDropshipLines(items) {
       unitPrice: dropshipPrice
     });
 
+    const display = resolveItemDisplaySnapshot(product, variant);
+
     orderItems.push({
       productId: product._id,
       variantId: variant._id,
       productCode: item.productCode,
+      productName: display.productName,
+      thumbnail: display.thumbnail,
       quantity: item.quantity,
       priceSnapshot: {
         base: dropshipPrice,
@@ -450,7 +482,12 @@ async function createDropshipOrder({ userId, dropshipperId, body }) {
         placedByUserId: userId,
         dropshipperId: partnerId,
         customerPhone: addressCheck.data.phone,
-        customerName: addressCheck.data.fullName
+        customerName: addressCheck.data.fullName,
+        customerEmail: String(
+          body?.customer?.email || body?.email || ''
+        )
+          .trim()
+          .toLowerCase() || null
       },
       shippingProvider: orderShippingProvider,
       inventoryHold,
@@ -511,6 +548,13 @@ async function createDropshipOrder({ userId, dropshipperId, body }) {
       throw createError(503, 'ORDER_ID_GENERATION_FAILED', 'Could not allocate unique order ID');
     }
     throw err;
+  }
+
+  // Soft CRM upsert after commit — never blocks Razorpay or rolls back the order
+  if (order) {
+    await dropshipCustomerService.maybeUpsertFromOrder(order, {
+      email: body?.customer?.email || body?.email
+    });
   }
 
   // Razorpay after commit (same pattern as ecomm checkout)
@@ -579,9 +623,123 @@ async function createDropshipOrder({ userId, dropshipperId, body }) {
   }
 }
 
+/**
+ * Public-safe carrier scan rows for dropshipper UI.
+ * Strips internal/provider noise; never invents events; caps list size.
+ * Read-only — does not mutate Mongo docs.
+ */
+function sanitizeTrackingEventsForDropship(rawEvents, { max = 20 } = {}) {
+  const list = Array.isArray(rawEvents) ? rawEvents : [];
+  const cap = Math.min(40, Math.max(1, Number(max) || 20));
+  const out = [];
+
+  for (const ev of list) {
+    if (!ev || typeof ev !== 'object') continue;
+    const status = String(ev.status || ev.current_status || '').trim();
+    const description = String(
+      ev.description ||
+        ev.activity ||
+        ev.message ||
+        ev.remarks ||
+        ev.comment ||
+        ev.status_code_description ||
+        ''
+    ).trim();
+    const location = String(ev.location || ev.city || '').trim();
+    const atRaw =
+      ev.at ??
+      ev.timestamp ??
+      ev.time ??
+      ev.date ??
+      ev.datetime ??
+      ev.status_time ??
+      null;
+    let at = null;
+    if (atRaw != null && atRaw !== '') {
+      if (atRaw instanceof Date && !Number.isNaN(atRaw.getTime())) {
+        at = atRaw.toISOString();
+      } else {
+        let s = String(atRaw).trim();
+        if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s)) s = s.replace(' ', 'T');
+        const d = new Date(s);
+        if (!Number.isNaN(d.getTime())) at = d.toISOString();
+        else at = String(atRaw).trim().slice(0, 40) || null;
+      }
+    }
+    if (!status && !description && !at) continue;
+    out.push({
+      status: status ? status.slice(0, 120) : null,
+      description: description ? description.slice(0, 280) : null,
+      location: location ? location.slice(0, 120) : null,
+      at
+    });
+  }
+
+  // Newest first for UI; keep only last `cap` after sort by time when possible
+  out.sort((a, b) => {
+    const ta = a.at ? Date.parse(a.at) : 0;
+    const tb = b.at ? Date.parse(b.at) : 0;
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
+
+  // Collapse near-duplicate carrier scans (e.g. Shiprocket "Custom Order" on every sync)
+  const isNoisyStatus = (status, description) => {
+    const s = String(status || description || '')
+      .toLowerCase()
+      .trim();
+    return (
+      s === 'custom order' ||
+      s === 'new' ||
+      s === 'order placed' ||
+      s === 'shipment update' ||
+      /cancelled_on_shiprocket|cancelled on shiprocket/.test(s)
+    );
+  };
+
+  const deduped = [];
+  for (const ev of out) {
+    const t = ev.at ? Date.parse(ev.at) : NaN;
+    const statusKey = String(ev.status || '').toLowerCase();
+    const descKey = String(ev.description || '').toLowerCase();
+    const last = deduped[deduped.length - 1];
+
+    if (
+      last &&
+      String(last.status || '').toLowerCase() === statusKey &&
+      String(last.description || '').toLowerCase() === descKey &&
+      isNoisyStatus(ev.status, ev.description)
+    ) {
+      continue;
+    }
+
+    const isDup = deduped.some((prev) => {
+      const sameStatus =
+        String(prev.status || '').toLowerCase() === statusKey;
+      const sameDesc =
+        String(prev.description || '').toLowerCase() === descKey;
+      if (!sameStatus || !sameDesc) return false;
+      const tp = prev.at ? Date.parse(prev.at) : NaN;
+      if (Number.isFinite(t) && Number.isFinite(tp)) {
+        const windowMs = isNoisyStatus(ev.status, ev.description)
+          ? 6 * 60 * 60 * 1000
+          : 30 * 60 * 1000;
+        return Math.abs(t - tp) <= windowMs;
+      }
+      return (
+        String(prev.location || '').toLowerCase() ===
+        String(ev.location || '').toLowerCase()
+      );
+    });
+    if (!isDup) deduped.push(ev);
+  }
+
+  return deduped.slice(0, cap);
+}
+
 function serializeDropshipOrder(order) {
   if (!order) return null;
   const o = typeof order.toObject === 'function' ? order.toObject() : order;
+  const si = o.shipmentInfo || null;
   return {
     orderId: o.orderId,
     storefront: o.storefront,
@@ -596,12 +754,36 @@ function serializeDropshipOrder(order) {
     balanceDueInr: o.balanceDueInr,
     paymentHoldExpiresAt: o.paymentHoldExpiresAt,
     dropshipMeta: o.dropshipMeta || null,
-    items: (o.items || []).map((it) => ({
-      productCode: it.productCode,
-      quantity: it.quantity,
-      priceSnapshot: it.priceSnapshot
-    })),
+    items: (o.items || []).map((it) => {
+      const thumbnail = it.thumbnail || null;
+      return {
+        productCode: it.productCode,
+        productName: it.productName || null,
+        /** Canonical snapshot field */
+        thumbnail,
+        /** FE normalizeBackendOrder also reads `image` */
+        image: thumbnail,
+        quantity: it.quantity,
+        priceSnapshot: it.priceSnapshot
+      };
+    }),
     shippingSnapshot: o.shippingSnapshot || null,
+    shippingProvider: o.shippingProvider || null,
+    shipmentInfo: si
+      ? {
+          awbCode: si.awbCode || null,
+          trackingNumber: si.trackingNumber || null,
+          courier: si.courier || null,
+          providerStatus: si.providerStatus || null,
+          estimatedDelivery: si.estimatedDelivery || null,
+          shippedAt: si.shippedAt || null,
+          outForDeliveryAt: si.outForDeliveryAt || null,
+          deliveredAt: si.deliveredAt || null,
+          labelDownloaded: Boolean(si.labelDownloaded),
+          /** Sanitized carrier scans only — no raw provider payloads */
+          trackingEvents: sanitizeTrackingEventsForDropship(si.rawEvents, { max: 20 })
+        }
+      : null,
     addressSnapshot: o.addressSnapshot
       ? {
           fullName: o.addressSnapshot.fullName,
@@ -614,6 +796,56 @@ function serializeDropshipOrder(order) {
     createdAt: o.createdAt,
     updatedAt: o.updatedAt
   };
+}
+
+/**
+ * Read-only enrich for legacy dropship orders that predate name/thumbnail snapshots.
+ * Mutates lean order docs in memory only — does not write to MongoDB.
+ */
+async function attachMissingItemDisplaySnapshots(orders) {
+  const list = Array.isArray(orders) ? orders.filter(Boolean) : [];
+  if (!list.length) return;
+
+  const codesNeeded = new Set();
+  for (const o of list) {
+    for (const it of o.items || []) {
+      const missingName = !String(it.productName || '').trim();
+      const missingThumb = !String(it.thumbnail || '').trim();
+      if (!missingName && !missingThumb) continue;
+      const code = normalizeProductCode(it.productCode);
+      if (code) codesNeeded.add(code);
+    }
+  }
+  if (!codesNeeded.size) return;
+
+  const products = await Product.find({
+    'variants.productCode': { $in: [...codesNeeded] }
+  })
+    .select('name title variants.productCode variants.title variants.images')
+    .lean();
+
+  const byCode = new Map();
+  for (const product of products) {
+    for (const variant of product.variants || []) {
+      const code = normalizeProductCode(variant.productCode);
+      if (!code || byCode.has(code)) continue;
+      byCode.set(code, resolveItemDisplaySnapshot(product, variant));
+    }
+  }
+
+  for (const o of list) {
+    for (const it of o.items || []) {
+      const code = normalizeProductCode(it.productCode);
+      const snap = code ? byCode.get(code) : null;
+      if (!snap) continue;
+      if (!String(it.productName || '').trim() && snap.productName) {
+        it.productName = snap.productName;
+      }
+      if (!String(it.thumbnail || '').trim() && snap.thumbnail) {
+        it.thumbnail = snap.thumbnail;
+      }
+    }
+  }
 }
 
 async function listDropshipOrdersForUser(userId, { page = 1, limit = 20, ref } = {}) {
@@ -641,6 +873,8 @@ async function listDropshipOrdersForUser(userId, { page = 1, limit = 20, ref } =
     Order.countDocuments(customerFilter)
   ]);
 
+  await attachMissingItemDisplaySnapshots(rows);
+
   return {
     orders: rows.map(serializeDropshipOrder),
     page: p,
@@ -662,10 +896,23 @@ async function getDropshipOrderForUser(userId, orderId) {
       ]
     })
   ).lean();
+  if (order) {
+    await attachMissingItemDisplaySnapshots([order]);
+  }
   return order;
 }
 
-async function listAdminDropshipOrders({ page = 1, limit = 20, ref, q, paymentStatus, orderStatus } = {}) {
+async function listAdminDropshipOrders({
+  page = 1,
+  limit = 20,
+  ref,
+  q,
+  paymentStatus,
+  orderStatus,
+  dropshipperId,
+  from,
+  to
+} = {}) {
   const p = Math.max(1, Number(page) || 1);
   const l = Math.min(100, Math.max(1, Number(limit) || 20));
   const filter = { storefront: DROPSHIP_STOREFRONT };
@@ -676,16 +923,51 @@ async function listAdminDropshipOrders({ page = 1, limit = 20, ref, q, paymentSt
   if (paymentStatus) filter.paymentStatus = String(paymentStatus).toLowerCase().trim();
   if (orderStatus) filter.orderStatus = String(orderStatus).toLowerCase().trim();
 
+  // Scope to one partner (ObjectId + string — legacy-safe)
+  const partnerRaw = dropshipperId != null ? String(dropshipperId).trim() : '';
+  if (partnerRaw) {
+    if (!mongoose.Types.ObjectId.isValid(partnerRaw)) {
+      const err = new Error('Invalid dropshipper id');
+      err.statusCode = 400;
+      err.code = 'INVALID_DROPSHIPPER_ID';
+      throw err;
+    }
+    const partnerOid = new mongoose.Types.ObjectId(partnerRaw);
+    filter.$and = [
+      ...(filter.$and || []),
+      {
+        $or: [
+          { 'dropshipMeta.dropshipperId': partnerOid },
+          { 'dropshipMeta.dropshipperId': partnerRaw }
+        ]
+      }
+    ];
+  }
+
+  const fromDate = from ? new Date(from) : null;
+  const toDate = to ? new Date(to) : null;
+  if (fromDate && !Number.isNaN(fromDate.getTime())) {
+    filter.createdAt = filter.createdAt || {};
+    fromDate.setHours(0, 0, 0, 0);
+    filter.createdAt.$gte = fromDate;
+  }
+  if (toDate && !Number.isNaN(toDate.getTime())) {
+    filter.createdAt = filter.createdAt || {};
+    toDate.setHours(23, 59, 59, 999);
+    filter.createdAt.$lte = toDate;
+  }
+
   const query = String(q || '').trim();
   if (query) {
     const safe = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    filter.$or = [
+    const searchOr = [
       { orderId: { $regex: safe, $options: 'i' } },
       { 'dropshipMeta.ref': { $regex: safe, $options: 'i' } },
       { 'dropshipMeta.customerPhone': { $regex: safe, $options: 'i' } },
       { 'dropshipMeta.customerName': { $regex: safe, $options: 'i' } },
       { 'addressSnapshot.postalCode': { $regex: safe, $options: 'i' } }
     ];
+    filter.$and = [...(filter.$and || []), { $or: searchOr }];
   }
 
   const [rows, total] = await Promise.all([
@@ -697,6 +979,8 @@ async function listAdminDropshipOrders({ page = 1, limit = 20, ref, q, paymentSt
     Order.countDocuments(filter)
   ]);
 
+  await attachMissingItemDisplaySnapshots(rows);
+
   return {
     orders: rows.map(serializeDropshipOrder),
     page: p,
@@ -707,10 +991,14 @@ async function listAdminDropshipOrders({ page = 1, limit = 20, ref, q, paymentSt
 }
 
 async function getAdminDropshipOrder(orderId) {
-  return Order.findOne({
+  const order = await Order.findOne({
     orderId: String(orderId || '').trim(),
     storefront: DROPSHIP_STOREFRONT
   }).lean();
+  if (order) {
+    await attachMissingItemDisplaySnapshots([order]);
+  }
+  return order;
 }
 
 module.exports = {
@@ -718,6 +1006,7 @@ module.exports = {
   quoteDropshipOrder,
   createDropshipOrder,
   serializeDropshipOrder,
+  attachMissingItemDisplaySnapshots,
   listDropshipOrdersForUser,
   getDropshipOrderForUser,
   listAdminDropshipOrders,

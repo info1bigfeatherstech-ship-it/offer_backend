@@ -33,18 +33,19 @@ const addressSchema = new mongoose.Schema({
     required: true,
   },
 
-  //  House / Flat / Building
+  // House / Flat / Building — optional (new UI folds this into addressLine1).
+  // Legacy rows still have values; keep field for courier compose + admin edits.
   houseNumber: {
     type: String,
-    required: true,
-    trim: true
+    trim: true,
+    default: ''
   },
 
-  // Street / Area / Locality
+  // Street / Area / Locality — optional (new UI folds this into addressLine2).
   area: {
     type: String,
-    required: true,
-    trim: true
+    trim: true,
+    default: ''
   },
 
   // Building (optional)

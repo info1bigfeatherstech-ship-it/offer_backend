@@ -56,6 +56,7 @@ const {
 } = require('../services/oosShippingSettlement.service');
 const {
   getAdminOrderMatch,
+  getAdminStorefrontLabel,
   mergeOrderScopeFilter
 } = require('../utils/adminOrderScope');
 const {
@@ -2284,7 +2285,8 @@ exports.adminFulfillmentShippingLabel = async (req, res) => {
 
 /**
  * GET /orders/admin/items/:orderId/fulfillment/shipping-label-file
- * Query: labelSource=custom|provider|auto (default auto for legacy)
+ * Query: labelSource=custom|provider|auto
+ * Default: custom for dropship scope, auto for ecomm/wholesale (legacy).
  * Scope: x-storefront must match order channel (via loadStaffOrder).
  */
 exports.adminFulfillmentShippingLabelFile = async (req, res) => {
@@ -2295,8 +2297,12 @@ exports.adminFulfillmentShippingLabelFile = async (req, res) => {
     if (!requireShipmentOpsAction(order, 'downloadLabel', res)) return;
 
     const isShipmozo = isShipmozoOrder(order);
+    const orderSf = String(order.storefront || getAdminStorefrontLabel(req) || 'ecomm')
+      .toLowerCase()
+      .trim();
+    const fileLabelDefault = orderSf === 'dropship' ? 'custom' : 'auto';
     const labelSource = normalizeLabelSource(
-      req.query?.labelSource || req.query?.source || 'auto'
+      req.query?.labelSource || req.query?.source || fileLabelDefault
     );
     let buf;
     let contentType = 'application/pdf';
@@ -3018,7 +3024,10 @@ exports.adminBulkShippingLabelsZip = async (req, res) => {
     }
     const parallel = parseBulkConcurrency(req.body?.concurrency);
     const scopeMatch = getAdminOrderMatch(req);
-    const bulkLabelSource = normalizeLabelSource(req.body?.labelSource || 'auto');
+    // Dropship admin scope defaults to custom branded labels; ecomm/wholesale keep legacy auto.
+    const bulkLabelDefault =
+      getAdminStorefrontLabel(req) === 'dropship' ? 'custom' : 'auto';
+    const bulkLabelSource = normalizeLabelSource(req.body?.labelSource || bulkLabelDefault);
 
     const results = await mapInConcurrentWindows(orderIds, parallel, async (oid) => {
       try {

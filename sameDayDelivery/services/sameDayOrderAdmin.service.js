@@ -351,6 +351,11 @@ async function cancelSameDayOrder({ orderId, adminUserId, reason, scopeMatch }) 
   order.markModified('returnInfo');
 
   await releaseOrderStockHold(order);
+  const orderLoyaltyReferralLifecycle = require('../../services/orderLoyaltyReferralLifecycle.service');
+  await orderLoyaltyReferralLifecycle.onOrderCancelledOrFailed(order, {
+    reason: 'admin_cancelled_same_day',
+    persistOrder: false
+  });
   await order.save();
 
   const refund = await attemptRefund(order, refundInr, 'same_day_order_cancelled');

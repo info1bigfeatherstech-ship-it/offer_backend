@@ -71,6 +71,13 @@ const checkoutRoutes = require('./routes/checkout.route');
 const shippingProviderRoutes = require('./routes/shipping-provider.route');
 const adminCouponRoutes = require('./routes/admin-coupons.route');
 const userCouponRoutes = require('./routes/user-coupons.route');
+const loyaltyPointsRoutes = require('./routes/loyalty-points.route');
+const adminLoyaltyPointsRoutes = require('./routes/admin-loyalty-points.route');
+const creditPointsRoutes = require('./routes/credit-points.route');
+const referralRoutes = require('./routes/referral.route');
+const adminReferralRoutes = require('./routes/admin-referral.route');
+const loyaltyBadgeRoutes = require('./routes/loyalty-badge.route');
+const adminLoyaltyBadgeRoutes = require('./routes/admin-loyalty-badge.route');
 const wholesalerRoutes = require('./routes/wholesaler.route');
 const productReviewPublicRoutes = require('./routes/product-review.public.route');
 const productReviewUserRoutes = require('./routes/product-review.user.route');
@@ -511,9 +518,11 @@ app.use('/api/products', limiters.products);
 app.use('/api/categories', limiters.categories);
 app.use('/api/products/search', limiters.search);
 app.use('/api/cart', limiters.cartWrite);
-app.use('/api/wishlist', limiters.write);
-app.use('/api/addresses', limiters.write);
-app.use('/api/delivery', limiters.write);
+// Wishlist / addresses / delivery / loyalty / notifications / reviews / same-day:
+// rate limits are applied per-route AFTER verifyToken (see each *.route.js) so
+// buckets are per userId and GETs use accountRead (not the write bucket).
+// Do not remount blanket limiters.write here — that would double-count and
+// force shared IP buckets before auth.
 app.use('/api/checkout/quote', limiters.checkoutQuote);
 app.use('/api/checkout/confirm', limiters.checkoutConfirm);
 app.use('/api/coupons', limiters.couponWrite);
@@ -534,9 +543,6 @@ app.use('/api/wholesaler/activate/verify', limiters.sensitive);
 app.use('/api/wholesaler/owner-review', limiters.sensitive);
 app.use('/api/oos-inquiries', limiters.sensitive);
 app.use('/api/gift-enquiries', limiters.sensitive);
-app.use('/api/same-day-delivery/quote', limiters.checkoutQuote);
-app.use('/api/same-day-delivery/confirm', limiters.checkoutConfirm);
-app.use('/api/same-day-delivery', limiters.write);
 
 // Orders: dedicated bucket (the `sensitive` cap blocked normal My Orders flow).
 app.use('/api/orders', limiters.orders);
@@ -754,6 +760,13 @@ app.get('/api', (req, res) => {
       checkout: '/api/checkout',
       delivery: '/api/delivery',
       coupons: '/api/coupons',
+      loyaltyPoints: '/api/loyalty-points',
+      adminLoyaltyPoints: '/api/admin/loyalty-points',
+      creditPoints: '/api/credit-points',
+      referral: '/api/referral',
+      adminReferral: '/api/admin/referral',
+      loyaltyBadges: '/api/loyalty-badges',
+      adminLoyaltyBadges: '/api/admin/loyalty-badges',
       productReviewsPublic: '/api/product-reviews/public/:productId',
       productReviews: '/api/product-reviews',
       adminProductReviews: '/api/admin/product-reviews'
@@ -786,12 +799,20 @@ app.use('/api/shipping-provider', shippingProviderRoutes);
 app.use('/api/delivery', deliveryRoutes);
 app.use('/api/admin/coupons', adminCouponRoutes);
 app.use('/api/coupons', userCouponRoutes);
-// Push rate limits are applied per-route (after verifyToken) inside push.route.js
-// so authenticated buckets are per userId; do not wrap the whole mount here.
+app.use('/api/loyalty-points', loyaltyPointsRoutes);
+app.use('/api/admin/loyalty-points', adminLoyaltyPointsRoutes);
+app.use('/api/credit-points', creditPointsRoutes);
+app.use('/api/referral', limiters.couponWrite, referralRoutes);
+app.use('/api/admin/referral', adminReferralRoutes);
+app.use('/api/loyalty-badges', loyaltyBadgeRoutes);
+app.use('/api/admin/loyalty-badges', adminLoyaltyBadgeRoutes);
+// Push / notifications / reviews / loyalty rate limits are applied per-route
+// (after verifyToken) inside their route files so authenticated buckets are
+// per userId; do not wrap the whole mount here.
 app.use('/api/push', pushRoutes);
-app.use('/api/notifications', limiters.write, userNotificationRoutes);
+app.use('/api/notifications', userNotificationRoutes);
 app.use('/api/product-reviews/public', limiters.products, productReviewPublicRoutes);
-app.use('/api/product-reviews', limiters.write, productReviewUserRoutes);
+app.use('/api/product-reviews', productReviewUserRoutes);
 app.use('/api/admin/product-reviews', limiters.admin, adminProductReviewRoutes);
 app.use('/api/wholesaler', wholesalerRoutes);
 app.use('/api/oos-inquiries', oosInquiryPublicRoutes);

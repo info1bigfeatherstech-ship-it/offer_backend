@@ -48,8 +48,17 @@ const dropshipperSchema = new mongoose.Schema(
     password: { type: String, select: false },
 
     subscriptionYears: { type: Number, default: 1 },
+    /** Snapshot of months applied at last activation/renewal (audit). */
+    subscriptionDurationMonths: { type: Number, default: 12, min: 1, max: 120 },
     subscriptionStartedAt: { type: Date, default: null },
     subscriptionExpiresAt: { type: Date, default: null, index: true },
+
+    /** Dedupe keys for automated warning emails (never block login if missing). */
+    subscriptionWarningState: {
+      lastExpiryEmailForExpiresAt: { type: String, default: null },
+      lastMinOrdersEmailMonthKey: { type: String, default: null },
+      lastEmailSentAt: { type: Date, default: null }
+    },
 
     activationOtpHash: { type: String, select: false },
     activationOtpExpiresAt: { type: Date, default: null },
@@ -82,7 +91,8 @@ const dropshipperSchema = new mongoose.Schema(
           amountInr: { type: Number },
           paidAt: { type: Date },
           previousExpiresAt: { type: Date, default: null },
-          nextExpiresAt: { type: Date }
+          nextExpiresAt: { type: Date },
+          durationMonths: { type: Number, default: null }
         }
       ],
       default: []

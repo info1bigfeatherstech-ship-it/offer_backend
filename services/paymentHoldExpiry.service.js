@@ -8,6 +8,7 @@ const Order = require('../models/Order');
 const logger = require('../utils/logger');
 const { releaseOrderStockHold } = require('./orderStockBridge.service');
 const { mergeOrderLineItemsIntoUserCart } = require('./restoreCartFromOrder.service');
+const orderLoyaltyReferralLifecycle = require('./orderLoyaltyReferralLifecycle.service');
 
 function getPaymentHoldMs() {
   const mins = Math.min(24 * 60, Math.max(5, Number(process.env.PAYMENT_HOLD_MINUTES || 30)));
@@ -120,6 +121,11 @@ class PaymentHoldExpiryService {
           order.paymentInfo.cancellationReason = 'payment_timeout';
           order.paymentInfo.cancelledAt = now;
           order.markModified('paymentInfo');
+          await orderLoyaltyReferralLifecycle.onOrderCancelledOrFailed(order, {
+            session,
+            reason: 'payment_timeout',
+            persistOrder: false
+          });
           await order.save({ session });
 
           await releaseOrderStockHold(order, session);

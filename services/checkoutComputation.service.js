@@ -5,6 +5,11 @@
 const crypto = require('crypto');
 const Coupon = require('../models/Coupon');
 const Product = require('../models/Product');
+const User = require('../models/User');
+const loyaltyPointsService = require('./loyaltyPoints.service');
+const creditPointsService = require('./creditPoints.service');
+const referralService = require('./referral.service');
+const loyaltyBadgeService = require('./loyaltyBadge.service');
 const {
   checkDeliveryAvailabilityForActiveProvider
 } = require('./shippingQuote.service');
@@ -317,6 +322,11 @@ async function computeCheckoutTotals({
   finalUserType,
   storefront = 'ecomm',
   couponCode,
+  referralCode = null,
+  badgeOfferId = null,
+  userId = null,
+  loyaltyPointsToRedeem = 0,
+  creditPointsToRedeem = 0,
   session,
   consumeCoupon,
   codAmountForShiprocket = 0,
@@ -324,13 +334,94 @@ async function computeCheckoutTotals({
   deliveryMetaOverride = null
 }) {
   const evaluated = await evaluateCartForCheckout(cart, finalUserType, session, storefront);
-  const { discount, appliedCouponCode } = await resolveCouponDiscount(
-    couponCode,
-    evaluated.subtotal,
-    finalUserType,
-    session,
-    { consumeUsage: consumeCoupon }
-  );
+
+  const normalizedCoupon = couponCode ? String(couponCode).trim().toUpperCase() : '';
+  const normalizedReferral = referralCode ? String(referralCode).trim().toUpperCase() : '';
+  const normalizedBadgeOfferId = badgeOfferId ? String(badgeOfferId).trim() : '';
+  const reqLoyaltyPoints = Math.max(0, Math.floor(Number(loyaltyPointsToRedeem) || 0));
+  const reqCreditPoints = Math.max(0, Math.floor(Number(creditPointsToRedeem) || 0));
+
+  // STRICT Option 1 Rule: Only ONE benefit per order across Coupon, Referral, Badge Offer, Loyalty Points, and Credit Points.
+  const activeBenefitKinds = [];
+  if (normalizedCoupon) activeBenefitKinds.push('coupon');
+  if (normalizedReferral) activeBenefitKinds.push('referral');
+  if (normalizedBadgeOfferId) activeBenefitKinds.push('badge_offer');
+  if (reqLoyaltyPoints > 0) activeBenefitKinds.push('loyalty_points');
+  if (reqCreditPoints > 0) activeBenefitKinds.push('credit_points');
+
+  if (activeBenefitKinds.length > 1) {
+    const err = new Error(
+      'Only one benefit (coupon, referral code, badge offer, loyalty points, or credit points) can be applied per order.'
+    );
+    err.statusCode = 400;
+    err.code = 'PROMO_EXCLUSIVITY_VIOLATION';
+    err.details = { appliedBenefits: activeBenefitKinds };
+    throw err;
+  }
+
+  if (normalizedCoupon && referralService.isReferralCodeFormat(normalizedCoupon)) {
+    const err = new Error('This is a referral code. Please apply it as a referral code instead of a coupon.');
+    err.statusCode = 400;
+    err.code = 'CODE_IS_REFERRAL';
+    throw err;
+  }
+
+  let discount = 0;
+  let appliedCouponCode = null;
+  let appliedReferral = null;
+  let appliedBadgeOffer = null;
+
+  if (normalizedReferral) {
+    const refQuote = await referralService.quoteDiscount({
+      code: normalizedReferral,
+      userId,
+      storefront,
+      subtotal: evaluated.subtotal,
+      session
+    });
+    discount = refQuote.discount;
+    appliedReferral = {
+      code: refQuote.code,
+      referralCodeId: refQuote.referralCodeId,
+      ownerUserId: refQuote.ownerUserId,
+      discountInr: refQuote.discount,
+      discountType: refQuote.discountType,
+      discountValue: refQuote.discountValue,
+      rewardPoints: refQuote.rewardPoints
+    };
+  } else if (normalizedBadgeOfferId) {
+    // Preliminary quote (deliveryCharges finalized below for free_shipping)
+    const badgeQuote = await loyaltyBadgeService.quoteBadgeOfferForCheckout({
+      offerId: normalizedBadgeOfferId,
+      userId,
+      storefront,
+      subtotal: evaluated.subtotal,
+      deliveryCharges: 0,
+      session
+    });
+    discount = badgeQuote.discountInr;
+    appliedBadgeOffer = {
+      offerId: badgeQuote.offerId,
+      badgeId: badgeQuote.badgeId,
+      badgeName: badgeQuote.badgeName,
+      title: badgeQuote.title,
+      offerType: badgeQuote.offerType,
+      discountInr: badgeQuote.discountInr,
+      freeShippingInr: 0,
+      bonusPoints: badgeQuote.bonusPoints || 0,
+      giftSnapshot: badgeQuote.giftSnapshot || undefined
+    };
+  } else if (normalizedCoupon) {
+    const couponRes = await resolveCouponDiscount(
+      normalizedCoupon,
+      evaluated.subtotal,
+      finalUserType,
+      session,
+      { consumeUsage: consumeCoupon }
+    );
+    discount = couponRes.discount;
+    appliedCouponCode = couponRes.appliedCouponCode;
+  }
 
   let deliveryCharges;
   let deliveryMeta;
@@ -421,14 +512,114 @@ async function computeCheckoutTotals({
   }
 
   const tax = calculateTax(evaluated.lines);
-  const totalAmount = roundMoney2(evaluated.subtotal + deliveryCharges + tax - discount);
+
+  // Finalize free_shipping badge offer against computed deliveryCharges
+  let freeShippingInr = 0;
+  if (appliedBadgeOffer && appliedBadgeOffer.offerType === 'free_shipping') {
+    freeShippingInr = roundMoney2(Math.max(0, deliveryCharges));
+    appliedBadgeOffer.freeShippingInr = freeShippingInr;
+  }
+  const effectiveDeliveryCharges = roundMoney2(Math.max(0, deliveryCharges - freeShippingInr));
+
+  // Loyalty / Credit points redemption (strict single-benefit: blocked when coupon/referral/badge offer applied)
+  let loyaltyPointsRedeemed = 0;
+  let loyaltyDiscount = 0;
+  let loyaltyRedeemQuote = null;
+  let creditPointsRedeemed = 0;
+  let creditDiscount = 0;
+  let creditRedeemQuote = null;
+  const hasOtherPromoApplied = Boolean(appliedCouponCode || appliedReferral || appliedBadgeOffer);
+
+  if (userId && storefront !== 'dropship') {
+    const [loyaltySettings, userDoc] = await Promise.all([
+      loyaltyPointsService.getSettings(storefront, { session }),
+      (session
+        ? User.findById(userId).select('loyalty creditPoints').session(session)
+        : User.findById(userId).select('loyalty creditPoints')
+      ).lean()
+    ]);
+
+    const balancePoints = Math.max(0, Math.floor(Number(userDoc?.loyalty?.pointsBalance || 0)));
+    // Enforce strict single-benefit exclusivity regardless of legacy stackWithCoupon value
+    const effectiveLoyaltySettings = hasOtherPromoApplied
+      ? { ...loyaltySettings, stackWithCoupon: false }
+      : loyaltySettings;
+
+    loyaltyRedeemQuote = loyaltyPointsService.computeRedeemQuote({
+      settings: effectiveLoyaltySettings,
+      balancePoints,
+      itemsSubtotal: evaluated.subtotal,
+      deliveryCharges: effectiveDeliveryCharges,
+      tax,
+      couponOrReferralDiscount: hasOtherPromoApplied ? Math.max(discount, 1) : 0,
+      pointsRequested: reqLoyaltyPoints > 0 ? reqLoyaltyPoints : null
+    });
+
+    if (reqLoyaltyPoints > 0) {
+      if (!loyaltyRedeemQuote.eligible || loyaltyRedeemQuote.pointsApplied <= 0) {
+        const err = new Error(
+          `Loyalty points cannot be redeemed on this order (${loyaltyRedeemQuote.reason || 'not_eligible'})`
+        );
+        err.statusCode = 400;
+        err.code = 'LOYALTY_REDEEM_NOT_ELIGIBLE';
+        err.details = { reason: loyaltyRedeemQuote.reason, loyaltyRedeemQuote };
+        throw err;
+      }
+      loyaltyPointsRedeemed = loyaltyRedeemQuote.pointsApplied;
+      loyaltyDiscount = loyaltyRedeemQuote.loyaltyDiscount;
+    }
+
+    const creditBalance = Math.max(0, Math.floor(Number(userDoc?.creditPoints?.balance || 0)));
+    creditRedeemQuote = creditPointsService.computeRedeemQuote({
+      balancePoints: creditBalance,
+      itemsSubtotal: evaluated.subtotal,
+      deliveryCharges: effectiveDeliveryCharges,
+      tax,
+      otherDiscount: hasOtherPromoApplied || loyaltyPointsRedeemed > 0 ? Math.max(discount + loyaltyDiscount, 1) : 0,
+      pointsRequested: reqCreditPoints > 0 ? reqCreditPoints : null
+    });
+
+    if (reqCreditPoints > 0) {
+      if (!creditRedeemQuote.eligible || creditRedeemQuote.pointsApplied <= 0) {
+        const err = new Error(
+          `Credit points cannot be redeemed on this order (${creditRedeemQuote.reason || 'not_eligible'})`
+        );
+        err.statusCode = 400;
+        err.code = 'CREDIT_REDEEM_NOT_ELIGIBLE';
+        err.details = { reason: creditRedeemQuote.reason, creditRedeemQuote };
+        throw err;
+      }
+      creditPointsRedeemed = creditRedeemQuote.pointsApplied;
+      creditDiscount = creditRedeemQuote.creditDiscount;
+    }
+  } else if (reqLoyaltyPoints > 0 || reqCreditPoints > 0) {
+    const err = new Error('Login required to redeem points');
+    err.statusCode = 401;
+    err.code = 'LOGIN_REQUIRED';
+    throw err;
+  }
+
+  const totalAmount = Math.max(
+    0,
+    roundMoney2(
+      evaluated.subtotal + effectiveDeliveryCharges + tax - discount - loyaltyDiscount - creditDiscount
+    )
+  );
 
   return {
     ...evaluated,
     lines: evaluated.lines,
     discount,
     appliedCouponCode,
-    deliveryCharges,
+    appliedReferral,
+    appliedBadgeOffer,
+    loyaltyPointsRedeemed,
+    loyaltyDiscount,
+    loyaltyRedeemQuote,
+    creditPointsRedeemed,
+    creditDiscount,
+    creditRedeemQuote,
+    deliveryCharges: effectiveDeliveryCharges,
     deliveryMeta,
     tax,
     totalAmount

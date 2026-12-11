@@ -16,7 +16,9 @@ const redisManager = require('../../config/redis.config');
 const tokenStore = require('../../config/tokenBlacklist');
 const { generateOTP, deliverOtpFor, getOtpExpiryMs } = require('../../services/otp.service');
 const logger = require('../../utils/logger');
+const policy = require('./dropshipSubscriptionPolicy.service');
 
+/** @deprecated Prefer settings.subscriptionDurationMonths; kept for older callers. */
 const SUBSCRIPTION_YEARS = 1;
 const DEFAULT_FEE_INR = 800;
 const SETTINGS_KEY = 'default';
@@ -88,6 +90,15 @@ function feeFromSettings(doc) {
   return roundMoney(n);
 }
 
+function durationMonthsFor(doc) {
+  return policy.durationMonthsFromSettings(doc);
+}
+
+function yearsLabelFromMonths(months) {
+  const m = policy.clampInt(months, 1, 120, policy.DEFAULT_DURATION_MONTHS);
+  return Math.max(1, Math.round(m / 12));
+}
+
 async function getSettingsDoc() {
   let doc = await DropshipperSettings.findOne({ key: SETTINGS_KEY });
   if (!doc) {
@@ -96,6 +107,9 @@ async function getSettingsDoc() {
         key: SETTINGS_KEY,
         subscriptionAmountInr: DEFAULT_FEE_INR,
         subscriptionYears: SUBSCRIPTION_YEARS,
+        subscriptionDurationMonths: policy.DEFAULT_DURATION_MONTHS,
+        minOrdersPerMonth: policy.DEFAULT_MIN_ORDERS_PER_MONTH,
+        expiryWarningDays: policy.DEFAULT_EXPIRY_WARNING_DAYS,
         registrationOpen: true
       });
     } catch (err) {
@@ -106,18 +120,24 @@ async function getSettingsDoc() {
       }
     }
   }
-  if (doc && doc.subscriptionYears !== SUBSCRIPTION_YEARS) {
-    doc.subscriptionYears = SUBSCRIPTION_YEARS;
+  // Backfill duration months once for legacy docs (no forced rewrite of fee/years every read).
+  if (doc && (doc.subscriptionDurationMonths == null || !Number.isFinite(Number(doc.subscriptionDurationMonths)))) {
+    doc.subscriptionDurationMonths = policy.DEFAULT_DURATION_MONTHS;
     await doc.save();
   }
   return doc;
 }
 
 function serializeSettings(doc) {
+  const months = durationMonthsFor(doc);
   return {
     channel: 'dropship',
     subscriptionAmountInr: feeFromSettings(doc),
-    subscriptionYears: SUBSCRIPTION_YEARS,
+    subscriptionDurationMonths: months,
+    subscriptionYears: yearsLabelFromMonths(months),
+    subscriptionDurationLabel: policy.formatDurationLabel(months),
+    minOrdersPerMonth: policy.minOrdersPerMonthFromSettings(doc),
+    expiryWarningDays: policy.expiryWarningDaysFromSettings(doc),
     registrationOpen: doc?.registrationOpen !== false,
     updatedAt: doc?.updatedAt || null
   };
@@ -176,9 +196,15 @@ function subscriptionActive(doc) {
   return Boolean(exp && exp.getTime() > Date.now());
 }
 
-function serializePublicAccount(doc) {
+function serializePublicAccount(doc, { warnings = null, durationMonths = null } = {}) {
   if (!doc) return null;
-  return {
+  const months =
+    durationMonths != null
+      ? durationMonths
+      : doc.subscriptionDurationMonths != null
+        ? policy.clampInt(doc.subscriptionDurationMonths, 1, 120, policy.DEFAULT_DURATION_MONTHS)
+        : policy.DEFAULT_DURATION_MONTHS;
+  const payload = {
     id: String(doc._id),
     fullName: doc.fullName,
     email: doc.email,
@@ -186,11 +212,17 @@ function serializePublicAccount(doc) {
     whatsappNumber: doc.whatsappNumber,
     businessName: doc.businessName || '',
     status: doc.status,
-    subscriptionYears: SUBSCRIPTION_YEARS,
+    subscriptionYears: yearsLabelFromMonths(months),
+    subscriptionDurationMonths: months,
+    subscriptionDurationLabel: policy.formatDurationLabel(months),
     subscriptionStartedAt: doc.subscriptionStartedAt || null,
     subscriptionExpiresAt: doc.subscriptionExpiresAt || null,
     subscriptionActive: subscriptionActive(doc)
   };
+  if (Array.isArray(warnings)) {
+    payload.subscriptionWarnings = warnings;
+  }
+  return payload;
 }
 
 function serializeAdminAccount(doc) {
@@ -533,13 +565,16 @@ async function startRegistration(body) {
   const applicant = validateApplicant(body);
   await assertCanRegister(applicant);
   const fee = feeFromSettings(settings);
+  const months = durationMonthsFor(settings);
   return {
     success: true,
     message: 'Application looks valid. Continue to payment.',
     preview: {
       amountDueInr: fee,
       subscriptionAmountInr: fee,
-      subscriptionYears: SUBSCRIPTION_YEARS,
+      subscriptionDurationMonths: months,
+      subscriptionYears: yearsLabelFromMonths(months),
+      subscriptionDurationLabel: policy.formatDurationLabel(months),
       currency: 'INR',
       registrationOpen: true
     },
@@ -562,11 +597,12 @@ async function createRegistrationPayment({ body, files }) {
   const fee = feeFromSettings(settings);
   const amountPaise = Math.round(fee * 100);
 
+  const months = durationMonthsFor(settings);
   const doc = existing || new DropshipperRegistrationRequest();
   applyApplicant(doc, applicant);
   doc.amountDueInr = fee;
   doc.amountPaidInr = 0;
-  doc.subscriptionYears = SUBSCRIPTION_YEARS;
+  doc.subscriptionYears = yearsLabelFromMonths(months);
   doc.status = 'pending_payment';
   doc.idProofUrl = proofs.idProof.url;
   doc.idProofPublicId = proofs.idProof.publicId;
@@ -609,7 +645,9 @@ async function createRegistrationPayment({ body, files }) {
     requestId: String(doc._id),
     request: { id: String(doc._id) },
     amountInr: fee,
-    subscriptionYears: SUBSCRIPTION_YEARS,
+    subscriptionDurationMonths: months,
+    subscriptionYears: yearsLabelFromMonths(months),
+    subscriptionDurationLabel: policy.formatDurationLabel(months),
     razorpay: {
       keyId,
       orderId: order.id,
@@ -706,7 +744,11 @@ async function getRegistrationStatus(requestId, query) {
   };
 }
 
-function profileFromRequest(request) {
+function profileFromRequest(request, { durationMonths } = {}) {
+  const months =
+    durationMonths != null
+      ? policy.clampInt(durationMonths, 1, 120, policy.DEFAULT_DURATION_MONTHS)
+      : policy.DEFAULT_DURATION_MONTHS;
   return {
     fullName: request.fullName,
     email: request.email,
@@ -723,7 +765,8 @@ function profileFromRequest(request) {
     monthlyEstimatedPurchase: request.monthlyEstimatedPurchase,
     registrationRequestId: request._id,
     status: 'pending_otp',
-    subscriptionYears: SUBSCRIPTION_YEARS,
+    subscriptionYears: yearsLabelFromMonths(months),
+    subscriptionDurationMonths: months,
     subscriptionStartedAt: null,
     subscriptionExpiresAt: null
   };
@@ -745,7 +788,9 @@ async function approveRequest(requestId, { note, reviewerId }) {
     throw createError(409, 'PAYMENT_REQUIRED', 'Payment must be verified before approval.');
   }
 
-  const profile = profileFromRequest(request);
+  const settings = await getSettingsDoc();
+  const months = durationMonthsFor(settings);
+  const profile = profileFromRequest(request, { durationMonths: months });
   let account = await Dropshipper.findOne({
     $or: [{ email: request.email }, { phone: request.phone }, { registrationRequestId: request._id }]
   });
@@ -920,13 +965,46 @@ async function listAccounts(query) {
       { businessName: { $regex: safe, $options: 'i' } }
     ];
   }
-  const [rows, total] = await Promise.all([
+  const [rows, total, settings] = await Promise.all([
     Dropshipper.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
-    Dropshipper.countDocuments(filter)
+    Dropshipper.countDocuments(filter),
+    getSettingsDoc()
   ]);
+
+  const activeIds = rows.filter((doc) => doc.status === 'active').map((doc) => doc._id);
+  let orderCounts = new Map();
+  try {
+    orderCounts = await policy.countPartnerOrdersThisMonthByIds(activeIds);
+  } catch (err) {
+    logger.warn('[dropshipperAuth] listAccounts order counts skipped', {
+      message: err?.message || String(err)
+    });
+  }
+
+  const accounts = [];
+  for (const doc of rows) {
+    let warnings = [];
+    try {
+      warnings = await policy.buildSubscriptionWarnings(doc, settings, {
+        ordersThisMonth: orderCounts.get(String(doc._id))
+      });
+    } catch (err) {
+      logger.warn('[dropshipperAuth] listAccounts warnings skipped', {
+        accountId: String(doc._id),
+        message: err?.message || String(err)
+      });
+      warnings = [];
+    }
+    accounts.push({
+      ...serializeAdminAccount(doc),
+      subscriptionWarnings: warnings,
+      whatsappWarnUrl: policy.buildWhatsAppWarnUrl(doc, warnings)
+    });
+  }
+
   return {
     success: true,
-    accounts: rows.map(serializeAdminAccount),
+    accounts,
     pagination: {
       page,
       limit,
@@ -942,15 +1020,39 @@ async function getAccount(accountId) {
   }
   const doc = await Dropshipper.findById(accountId).lean();
   if (!doc) throw createError(404, 'ACCOUNT_NOT_FOUND', 'Dropshipper account not found');
-  return { success: true, account: serializeAdminAccount(doc) };
+  const settings = await getSettingsDoc();
+  let warnings = [];
+  try {
+    warnings = await policy.buildSubscriptionWarnings(doc, settings);
+  } catch (err) {
+    logger.warn('[dropshipperAuth] admin account warnings skipped', {
+      accountId: String(accountId),
+      message: err?.message || String(err)
+    });
+  }
+  const account = {
+    ...serializeAdminAccount(doc),
+    subscriptionWarnings: warnings,
+    whatsappWarnUrl: policy.buildWhatsAppWarnUrl(doc, warnings)
+  };
+  return { success: true, account };
 }
 
 async function updateSettings(body, reviewerId) {
   const doc = await getSettingsDoc();
   const hasFee = body && Object.prototype.hasOwnProperty.call(body, 'subscriptionAmountInr');
   const hasOpen = body && Object.prototype.hasOwnProperty.call(body, 'registrationOpen');
-  if (!hasFee && !hasOpen) {
-    throw createError(400, 'VALIDATION_ERROR', 'Provide subscriptionAmountInr and/or registrationOpen');
+  const hasDuration =
+    body && Object.prototype.hasOwnProperty.call(body, 'subscriptionDurationMonths');
+  const hasMinOrders = body && Object.prototype.hasOwnProperty.call(body, 'minOrdersPerMonth');
+  const hasWarnDays = body && Object.prototype.hasOwnProperty.call(body, 'expiryWarningDays');
+
+  if (!hasFee && !hasOpen && !hasDuration && !hasMinOrders && !hasWarnDays) {
+    throw createError(
+      400,
+      'VALIDATION_ERROR',
+      'Provide subscriptionAmountInr, registrationOpen, subscriptionDurationMonths, minOrdersPerMonth, and/or expiryWarningDays'
+    );
   }
   if (hasFee) {
     const n = Number(body.subscriptionAmountInr);
@@ -960,7 +1062,41 @@ async function updateSettings(body, reviewerId) {
     doc.subscriptionAmountInr = roundMoney(n);
   }
   if (hasOpen) doc.registrationOpen = parseBool(body.registrationOpen);
-  doc.subscriptionYears = SUBSCRIPTION_YEARS;
+  if (hasDuration) {
+    const months = policy.clampInt(body.subscriptionDurationMonths, 1, 120, NaN);
+    if (!Number.isFinite(months)) {
+      throw createError(
+        400,
+        'INVALID_DURATION',
+        'subscriptionDurationMonths must be an integer between 1 and 120'
+      );
+    }
+    doc.subscriptionDurationMonths = months;
+  }
+  if (hasMinOrders) {
+    const minOrders = policy.clampInt(body.minOrdersPerMonth, 0, 1000, NaN);
+    if (!Number.isFinite(minOrders)) {
+      throw createError(
+        400,
+        'INVALID_MIN_ORDERS',
+        'minOrdersPerMonth must be an integer between 0 and 1000 (0 disables the check)'
+      );
+    }
+    doc.minOrdersPerMonth = minOrders;
+  }
+  if (hasWarnDays) {
+    const days = policy.clampInt(body.expiryWarningDays, 0, 90, NaN);
+    if (!Number.isFinite(days)) {
+      throw createError(
+        400,
+        'INVALID_WARNING_DAYS',
+        'expiryWarningDays must be an integer between 0 and 90 (0 disables expiry warnings)'
+      );
+    }
+    doc.expiryWarningDays = days;
+  }
+  // Keep legacy years coherent with months; never force hardcoded 1 forever.
+  doc.subscriptionYears = yearsLabelFromMonths(durationMonthsFor(doc));
   if (reviewerId && mongoose.Types.ObjectId.isValid(String(reviewerId))) {
     doc.updatedBy = reviewerId;
   }
@@ -1128,15 +1264,23 @@ async function completeActivation(body) {
     throw createError(400, 'OTP_INVALID', 'Invalid OTP');
   }
 
+  const settings = await getSettingsDoc();
+  const months = durationMonthsFor(settings);
   const now = new Date();
   account.password = await bcrypt.hash(password, BCRYPT_ROUNDS);
   account.activationOtpHash = undefined;
   account.activationOtpExpiresAt = null;
   account.activationOtpAttempts = 0;
   account.status = 'active';
-  account.subscriptionYears = SUBSCRIPTION_YEARS;
+  account.subscriptionYears = yearsLabelFromMonths(months);
+  account.subscriptionDurationMonths = months;
   account.subscriptionStartedAt = now;
-  account.subscriptionExpiresAt = addYears(now, SUBSCRIPTION_YEARS);
+  account.subscriptionExpiresAt = policy.addMonths(now, months);
+  account.subscriptionWarningState = {
+    lastExpiryEmailForExpiresAt: null,
+    lastMinOrdersEmailMonthKey: null,
+    lastEmailSentAt: null
+  };
   await account.save();
 
   if (account.registrationRequestId) {
@@ -1148,7 +1292,7 @@ async function completeActivation(body) {
 
   return {
     success: true,
-    message: 'Account activated. Your 1-year subscription has started. Please login.'
+    message: `Account activated. Your ${policy.formatDurationLabel(months)} subscription has started. Please login.`
   };
 }
 
@@ -1400,8 +1544,31 @@ function subscriptionGate(profile) {
 
 async function logout({ accessToken, refreshToken, dropshipperId }) {
   await blacklistAccessToken(accessToken);
-  if (refreshToken && dropshipperId && mongoose.Types.ObjectId.isValid(String(dropshipperId))) {
-    const account = await Dropshipper.findById(dropshipperId).select('+refreshTokens');
+
+  let accountId = dropshipperId;
+  if (!accountId && refreshToken) {
+    try {
+      const decoded = jwt.decode(refreshToken);
+      if (decoded?.type === 'refresh' && decoded?.portal === 'dropshipper' && decoded?.id) {
+        accountId = decoded.id;
+      }
+    } catch {
+      /* ignore malformed refresh */
+    }
+  }
+  if (!accountId && accessToken) {
+    try {
+      const decoded = jwt.decode(accessToken);
+      if (decoded?.type === 'access' && decoded?.portal === 'dropshipper' && decoded?.id) {
+        accountId = decoded.id;
+      }
+    } catch {
+      /* ignore malformed access */
+    }
+  }
+
+  if (refreshToken && accountId && mongoose.Types.ObjectId.isValid(String(accountId))) {
+    const account = await Dropshipper.findById(accountId).select('+refreshTokens');
     if (account) {
       const tokenHash = hashString(refreshToken);
       account.refreshTokens = (account.refreshTokens || []).filter((row) => row?.tokenHash !== tokenHash);
@@ -1427,18 +1594,21 @@ async function loadRenewableAccount(dropshipperId) {
   return account;
 }
 
-function buildRenewQuote(account, fee) {
+function buildRenewQuote(account, fee, settings) {
   const now = new Date();
   const currentExpiry = account.subscriptionExpiresAt ? new Date(account.subscriptionExpiresAt) : null;
   const renewsFrom = currentExpiry && currentExpiry.getTime() > now.getTime() ? currentExpiry : now;
+  const months = durationMonthsFor(settings);
   return {
     subscriptionAmountInr: fee,
-    subscriptionYears: SUBSCRIPTION_YEARS,
+    subscriptionDurationMonths: months,
+    subscriptionYears: yearsLabelFromMonths(months),
+    subscriptionDurationLabel: policy.formatDurationLabel(months),
     currency: 'INR',
     currentStatus: account.status,
     subscriptionExpiresAt: account.subscriptionExpiresAt || null,
     renewsFrom,
-    nextExpiresAt: addYears(renewsFrom, SUBSCRIPTION_YEARS)
+    nextExpiresAt: policy.addMonths(renewsFrom, months)
   };
 }
 
@@ -1447,7 +1617,7 @@ async function renewQuote(dropshipperId) {
   const settings = await getSettingsDoc();
   return {
     success: true,
-    quote: buildRenewQuote(account, feeFromSettings(settings))
+    quote: buildRenewQuote(account, feeFromSettings(settings), settings)
   };
 }
 
@@ -1493,7 +1663,7 @@ async function renewCreatePayment(dropshipperId) {
       amount: order.amount,
       currency: order.currency || 'INR'
     },
-    quote: buildRenewQuote(account, fee)
+    quote: buildRenewQuote(account, fee, settings)
   };
 }
 
@@ -1533,18 +1703,27 @@ async function renewVerifyPayment(dropshipperId, body) {
     expectedPaise
   });
 
+  const settings = await getSettingsDoc();
+  const months = durationMonthsFor(settings);
   const previousExpiresAt = account.subscriptionExpiresAt || null;
   const now = new Date();
   const base =
     previousExpiresAt && new Date(previousExpiresAt).getTime() > now.getTime()
       ? new Date(previousExpiresAt)
       : now;
-  const nextExpiresAt = addYears(base, SUBSCRIPTION_YEARS);
+  const nextExpiresAt = policy.addMonths(base, months);
 
   account.status = 'active';
-  account.subscriptionYears = SUBSCRIPTION_YEARS;
+  account.subscriptionYears = yearsLabelFromMonths(months);
+  account.subscriptionDurationMonths = months;
   if (!account.subscriptionStartedAt) account.subscriptionStartedAt = now;
   account.subscriptionExpiresAt = nextExpiresAt;
+  // New billing window — allow warning emails again for the new expiry / month.
+  account.subscriptionWarningState = {
+    lastExpiryEmailForExpiresAt: null,
+    lastMinOrdersEmailMonthKey: null,
+    lastEmailSentAt: null
+  };
   account.renewalHistory = [
     ...(account.renewalHistory || []),
     {
@@ -1553,7 +1732,8 @@ async function renewVerifyPayment(dropshipperId, body) {
       amountInr: account.renewalPending.amountInr,
       paidAt: now,
       previousExpiresAt,
-      nextExpiresAt
+      nextExpiresAt,
+      durationMonths: months
     }
   ].slice(-20);
   account.renewalPending = undefined;
@@ -1569,16 +1749,36 @@ async function renewVerifyPayment(dropshipperId, body) {
 
   return {
     success: true,
-    message: 'Subscription renewed for 1 year.',
-    dropshipper: serializePublicAccount(account)
+    message: `Subscription renewed for ${policy.formatDurationLabel(months)}.`,
+    dropshipper: serializePublicAccount(account, { durationMonths: months })
   };
+}
+
+async function attachSubscriptionWarnings(accountDoc) {
+  try {
+    const settings = await getSettingsDoc();
+    const warnings = await policy.buildSubscriptionWarnings(accountDoc, settings);
+    // Soft email side-effect; never blocks /me
+    await policy.maybeSendWarningEmails(accountDoc, warnings);
+    return warnings;
+  } catch (err) {
+    logger.warn('[dropshipperAuth] subscription warnings skipped', {
+      dropshipperId: accountDoc?._id ? String(accountDoc._id) : null,
+      message: err?.message || String(err)
+    });
+    return [];
+  }
 }
 
 async function getMe(dropshipperId) {
   const account = await Dropshipper.findById(dropshipperId);
   if (!account) throw createError(401, 'UNAUTHORIZED', 'Dropshipper account not found');
   await syncExpiry(account);
-  return { success: true, dropshipper: serializePublicAccount(account) };
+  const warnings = await attachSubscriptionWarnings(account);
+  return {
+    success: true,
+    dropshipper: serializePublicAccount(account, { warnings })
+  };
 }
 
 module.exports = {

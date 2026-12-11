@@ -327,6 +327,13 @@ async function runAdminCancelOrderSingle(orderId, opts = {}) {
     order.markModified('paymentInfo');
     order.markModified('returnInfo');
 
+    const orderLoyaltyReferralLifecycle = require('./orderLoyaltyReferralLifecycle.service');
+    await orderLoyaltyReferralLifecycle.onOrderCancelledOrFailed(order, {
+      session,
+      reason: 'admin_cancelled',
+      persistOrder: false
+    });
+
     await order.save({ session });
     await releaseOrderStockHold(order, session);
     await order.save({ session });

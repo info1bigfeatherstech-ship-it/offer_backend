@@ -37,8 +37,13 @@ function resolveRetryAfterSeconds(req, windowMs) {
   return Math.max(1, Math.ceil(windowMs / 1000));
 }
 
+function isReadMethod(method) {
+  const m = String(method || '').toUpperCase();
+  return m === 'GET' || m === 'HEAD' || m === 'OPTIONS';
+}
+
 // Different limits for different endpoints (Industry standard).
-// Public browse limits are env-overridable for live traffic tuning without code changes.
+// Public browse / account read limits are env-overridable for live traffic tuning.
 const rateLimits = {
   // Public read (products, categories) — high enough for home multi-section + load-more
   publicRead: {
@@ -53,9 +58,19 @@ const rateLimits = {
     message: 'Search limit exceeded, please wait'
   },
 
+  /**
+   * Authenticated/account reads (loyalty, badges, notifications, wishlist GET, addresses GET).
+   * Kept separate from `write` so navbar/checkout polling cannot block address saves.
+   */
+  accountRead: {
+    windowMs: envWindowMs('RATE_LIMIT_ACCOUNT_READ_WINDOW_SEC', 15 * 60 * 1000),
+    max: envInt('RATE_LIMIT_ACCOUNT_READ_MAX', 600),
+    message: 'Too many account requests, please slow down'
+  },
+
   write: {
-    windowMs: 15 * 60 * 1000,
-    max: 100,
+    windowMs: envWindowMs('RATE_LIMIT_WRITE_WINDOW_SEC', 15 * 60 * 1000),
+    max: envInt('RATE_LIMIT_WRITE_MAX', 150),
     message: 'Too many write operations'
   },
 
@@ -158,20 +173,45 @@ const createRateLimiter = (type, skipPaths = []) => {
   });
 };
 
-const limiters = {
-  products: createRateLimiter('publicRead', ['/health', '/api/health']),
-  categories: createRateLimiter('publicRead', ['/health', '/api/health']),
-  search: createRateLimiter('search', ['/health', '/api/health']),
-  write: createRateLimiter('write', ['/health', '/api/health']),
-  cartWrite: createRateLimiter('cartWrite', ['/health', '/api/health']),
-  couponWrite: createRateLimiter('couponWrite', ['/health', '/api/health']),
-  checkoutQuote: createRateLimiter('checkoutQuote', ['/health', '/api/health']),
-  checkoutConfirm: createRateLimiter('checkoutConfirm', ['/health', '/api/health']),
-  sensitive: createRateLimiter('sensitive', ['/health', '/api/health']),
-  orders: createRateLimiter('orders', ['/health', '/api/health']),
-  admin: createRateLimiter('admin', ['/health', '/api/health']),
-  pushWrite: createRateLimiter('pushWrite', ['/health', '/api/health']),
-  pushRead: createRateLimiter('pushRead', ['/health', '/api/health'])
+/**
+ * Route GETs to the read limiter and mutations to the write limiter.
+ * Useful for mounts that mix browse + mutate without per-route wiring.
+ */
+const createMethodSplitLimiter = (readType, writeType, skipPaths = []) => {
+  const readLimiter = createRateLimiter(readType, skipPaths);
+  const writeLimiter = createRateLimiter(writeType, skipPaths);
+  return (req, res, next) => {
+    if (isReadMethod(req.method)) {
+      return readLimiter(req, res, next);
+    }
+    return writeLimiter(req, res, next);
+  };
 };
 
-module.exports = { limiters, createRateLimiter, rateLimits };
+const HEALTH_SKIP = ['/health', '/api/health'];
+
+const limiters = {
+  products: createRateLimiter('publicRead', HEALTH_SKIP),
+  categories: createRateLimiter('publicRead', HEALTH_SKIP),
+  search: createRateLimiter('search', HEALTH_SKIP),
+  accountRead: createRateLimiter('accountRead', HEALTH_SKIP),
+  write: createRateLimiter('write', HEALTH_SKIP),
+  accountTraffic: createMethodSplitLimiter('accountRead', 'write', HEALTH_SKIP),
+  cartWrite: createRateLimiter('cartWrite', HEALTH_SKIP),
+  couponWrite: createRateLimiter('couponWrite', HEALTH_SKIP),
+  checkoutQuote: createRateLimiter('checkoutQuote', HEALTH_SKIP),
+  checkoutConfirm: createRateLimiter('checkoutConfirm', HEALTH_SKIP),
+  sensitive: createRateLimiter('sensitive', HEALTH_SKIP),
+  orders: createRateLimiter('orders', HEALTH_SKIP),
+  admin: createRateLimiter('admin', HEALTH_SKIP),
+  pushWrite: createRateLimiter('pushWrite', HEALTH_SKIP),
+  pushRead: createRateLimiter('pushRead', HEALTH_SKIP)
+};
+
+module.exports = {
+  limiters,
+  createRateLimiter,
+  createMethodSplitLimiter,
+  rateLimits,
+  isReadMethod
+};

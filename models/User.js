@@ -245,6 +245,74 @@ const userSchema = new mongoose.Schema(
         maxlength: 512,
       },
     },
+
+    /**
+     * Shared Loyalty & Referral Points wallet cache.
+     * Append-only `LoyaltyPointLedger` is the source of truth; cached values here
+     * are updated atomically by `loyaltyPoints.service.js`.
+     */
+    loyalty: {
+      pointsBalance: {
+        type: Number,
+        default: 0,
+        min: 0,
+        index: true
+      },
+      pointsLifetimeEarned: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      pointsLifetimeRedeemed: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      qualifyingSpendInr: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      qualifyingOrdersCount: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      currentBadgeId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'LoyaltyBadge',
+        default: null,
+        index: true
+      },
+      badgeEvaluatedAt: {
+        type: Date,
+        default: null
+      }
+    },
+
+    /**
+     * Separate Credit Points wallet (return/store credit).
+     * 1 Credit Point = ₹1. Distinct from Loyalty Points.
+     * Append-only `CreditPointLedger` is the source of truth.
+     */
+    creditPoints: {
+      balance: {
+        type: Number,
+        default: 0,
+        min: 0,
+        index: true
+      },
+      lifetimeEarned: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      lifetimeRedeemed: {
+        type: Number,
+        default: 0,
+        min: 0
+      }
+    },
   },
   { timestamps: true }
 );

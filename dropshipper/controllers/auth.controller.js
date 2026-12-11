@@ -2,6 +2,10 @@
 
 const authService = require('../services/dropshipperAuth.service');
 const logger = require('../../utils/logger');
+const { getRefreshCookieOptions } = require('../../utils/refreshCookieOptions');
+
+/** Scoped httpOnly refresh cookie — mirrors ecomm/admin portal cookies. */
+const DROPSHIP_REFRESH_COOKIE = 'refreshToken_dropshipper';
 
 function handleError(res, err) {
   const known = Number(err?.statusCode) >= 400 && err?.code && err?.message;
@@ -26,6 +30,32 @@ function handleError(res, err) {
     code: err.code,
     message: err.message
   });
+}
+
+function setDropshipRefreshCookie(req, res, refreshToken) {
+  if (!refreshToken) return;
+  res.cookie(DROPSHIP_REFRESH_COOKIE, refreshToken, getRefreshCookieOptions(req));
+}
+
+function clearDropshipRefreshCookie(req, res) {
+  res.clearCookie(DROPSHIP_REFRESH_COOKIE, getRefreshCookieOptions(req));
+}
+
+/**
+ * Prefer httpOnly cookie; accept body.refreshToken as migration fallback
+ * for clients that still hold a legacy localStorage refresh token.
+ */
+function readDropshipRefreshToken(req) {
+  const fromCookie = String(req.cookies?.[DROPSHIP_REFRESH_COOKIE] || '').trim();
+  if (fromCookie) return fromCookie;
+  return String(req.body?.refreshToken || '').trim();
+}
+
+/** Strip refreshToken from JSON so XSS cannot read it from responses. */
+function publicSessionPayload(session) {
+  if (!session || typeof session !== 'object') return session;
+  const { refreshToken, ...rest } = session;
+  return rest;
 }
 
 exports.getSubscriptionSettings = async (req, res) => {
@@ -90,7 +120,11 @@ exports.completeActivation = async (req, res) => {
 
 exports.login = async (req, res) => {
   try {
-    return res.json(await authService.login(req.body || {}));
+    const result = await authService.login(req.body || {});
+    if (result?.refreshToken) {
+      setDropshipRefreshCookie(req, res, result.refreshToken);
+    }
+    return res.json(publicSessionPayload(result));
   } catch (err) {
     return handleError(res, err);
   }
@@ -98,8 +132,14 @@ exports.login = async (req, res) => {
 
 exports.refresh = async (req, res) => {
   try {
-    return res.json(await authService.refreshSession(req.body || {}));
+    const refreshToken = readDropshipRefreshToken(req);
+    const result = await authService.refreshSession({ refreshToken });
+    if (result?.refreshToken) {
+      setDropshipRefreshCookie(req, res, result.refreshToken);
+    }
+    return res.json(publicSessionPayload(result));
   } catch (err) {
+    clearDropshipRefreshCookie(req, res);
     return handleError(res, err);
   }
 };
@@ -112,17 +152,23 @@ exports.me = async (req, res) => {
   }
 };
 
+/**
+ * Logout does not require a live access JWT so expired sessions can still
+ * clear the httpOnly refresh cookie and revoke the server-side session.
+ */
 exports.logout = async (req, res) => {
   try {
     const accessToken = authService.readBearer(req.headers.authorization);
-    return res.json(
-      await authService.logout({
-        accessToken,
-        refreshToken: req.body?.refreshToken,
-        dropshipperId: req.dropshipperId
-      })
-    );
+    const refreshToken = readDropshipRefreshToken(req);
+    const result = await authService.logout({
+      accessToken,
+      refreshToken,
+      dropshipperId: req.dropshipperId || null
+    });
+    clearDropshipRefreshCookie(req, res);
+    return res.json(result);
   } catch (err) {
+    clearDropshipRefreshCookie(req, res);
     return handleError(res, err);
   }
 };

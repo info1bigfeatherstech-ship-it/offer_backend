@@ -15,6 +15,7 @@ const { authorizeRoles } = require('../../middlewares/authorize-roles.middleware
 const controller = require('../controllers/adminDropshipProduct.controller');
 const orderController = require('../controllers/adminDropshipOrder.controller');
 const accountController = require('../controllers/adminAccount.controller');
+const customerController = require('../controllers/adminDropshipCustomer.controller');
 
 const readRoles = authorizeRoles('admin', 'product_manager', 'inventory_manager');
 const writeRoles = authorizeRoles('admin', 'product_manager');
@@ -42,7 +43,24 @@ router.post('/requests/:id/reject', adminWrite, accountController.rejectRequest)
 
 // Activated partner accounts
 router.get('/accounts', accountReadRoles, accountController.listAccounts);
+// Detail analytics must be registered before bare :id if paths overlap — explicit subpath is fine.
+router.get(
+  '/accounts/:id/analytics',
+  orderReadRoles,
+  orderController.getPartnerDetail
+);
+router.get(
+  '/accounts/:id/customers',
+  orderReadRoles,
+  customerController.listPartnerCustomers
+);
 router.get('/accounts/:id', accountReadRoles, accountController.getAccount);
+
+// Partner analytics (before :id style routes)
+router.get('/analytics', orderReadRoles, orderController.getAnalytics);
+
+// Cross-partner customer CRM (dedicated — not only inside orders)
+router.get('/customers', orderReadRoles, customerController.listCustomers);
 
 // Dropship orders (dedicated list — does not alter ecomm/wholesale order panels)
 router.get('/orders', orderReadRoles, orderController.listOrders);

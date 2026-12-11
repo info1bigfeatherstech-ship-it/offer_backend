@@ -8,6 +8,13 @@ const orderItemSchema = new mongoose.Schema(
     variantId: { type: mongoose.Schema.Types.ObjectId },
     /** Snapshot of variant.productCode at order time (inventory SSOT key) */
     productCode: { type: String, trim: true, uppercase: true, default: null },
+    /**
+     * Display snapshots at order time (dropship UI / history).
+     * Lean strings only — never store binary images. Optional for legacy rows.
+     */
+    productName: { type: String, trim: true, maxlength: 200, default: null },
+    /** First variant image URL at order time (Cloudinary/CDN URL, max ~500 chars). */
+    thumbnail: { type: String, trim: true, maxlength: 500, default: null },
     quantity: { type: Number, required: true, min: 1 },
     priceSnapshot: {
       base: { type: Number, required: true },
@@ -69,7 +76,9 @@ const orderSchema = new mongoose.Schema(
         index: true
       },
       customerPhone: { type: String, default: null },
-      customerName: { type: String, default: null }
+      customerName: { type: String, default: null },
+      /** Optional end-customer email (dropship create-order form). */
+      customerEmail: { type: String, default: null, trim: true, lowercase: true }
     },
 
     /**
@@ -284,6 +293,30 @@ const orderSchema = new mongoose.Schema(
       refundInitiatedAt: Date,
       refundAmount: Number,
       refundId: String,
+      /**
+       * Settlement choice after warehouse receive/QC:
+       * - refund = money refunded via Razorpay
+       * - credit_points = store credit granted (mutually exclusive with refund)
+       * - none/null = not settled yet
+       */
+      settlementType: {
+        type: String,
+        enum: ['refund', 'credit_points', 'none', null],
+        default: null
+      },
+      creditPointsGranted: { type: Boolean, default: false },
+      creditPointsAmount: { type: Number, default: null, min: 0 },
+      creditPointsLedgerId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'CreditPointLedger',
+        default: null
+      },
+      creditPointsGrantedAt: { type: Date, default: null },
+      creditPointsGrantedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'AdminUser',
+        default: null
+      },
       status: String,
       /** `cancellation` = order cancelled before delivery; `product_return` = post-delivery return flow */
       refundContext: { type: String, enum: ['cancellation', 'product_return', null], default: null },
@@ -363,6 +396,82 @@ const orderSchema = new mongoose.Schema(
     appliedCoupon: {
         code: { type: String },
         discount: { type: Number, default: 0 }
+    },
+
+    /** Loyalty points redeemed & earned tracking (shared wallet) */
+    loyaltyPoints: {
+      redeemed: { type: Number, default: 0, min: 0 },
+      discountInr: { type: Number, default: 0, min: 0 },
+      redeemStatus: {
+        type: String,
+        enum: ['none', 'pending', 'debited', 'restored'],
+        default: 'none'
+      },
+      earned: { type: Number, default: 0, min: 0 },
+      earnStatus: {
+        type: String,
+        enum: ['pending', 'credited', 'clawed_back', 'skipped', 'none'],
+        default: 'none'
+      },
+      redeemLedgerId: { type: mongoose.Schema.Types.ObjectId, ref: 'LoyaltyPointLedger', default: null },
+      earnLedgerId: { type: mongoose.Schema.Types.ObjectId, ref: 'LoyaltyPointLedger', default: null },
+      clawbackLedgerId: { type: mongoose.Schema.Types.ObjectId, ref: 'LoyaltyPointLedger', default: null },
+      earnCreditedAt: { type: Date, default: null },
+      clawedBackAt: { type: Date, default: null }
+    },
+
+    /**
+     * Credit Points redeemed at checkout (store credit wallet).
+     * Distinct from loyaltyPoints. 1 point = ₹1.
+     */
+    creditPoints: {
+      redeemed: { type: Number, default: 0, min: 0 },
+      discountInr: { type: Number, default: 0, min: 0 },
+      redeemStatus: {
+        type: String,
+        enum: ['none', 'pending', 'debited', 'restored'],
+        default: 'none'
+      },
+      redeemLedgerId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'CreditPointLedger',
+        default: null
+      }
+    },
+
+    /** Referral code snapshot applied at checkout (mutually exclusive with appliedCoupon & appliedBadgeOffer) */
+    appliedReferral: {
+      code: { type: String, default: null },
+      referralCodeId: { type: mongoose.Schema.Types.ObjectId, ref: 'ReferralCode', default: null },
+      ownerUserId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      discountInr: { type: Number, default: 0, min: 0 },
+      discountType: { type: String, enum: ['percentage', 'fixed', null], default: null },
+      discountValue: { type: Number, default: 0 },
+      rewardPoints: { type: Number, default: 0, min: 0 }
+    },
+
+    /** Loyalty Badge Offer snapshot applied at checkout (mutually exclusive with coupon, referral & points) */
+    appliedBadgeOffer: {
+      offerId: { type: mongoose.Schema.Types.ObjectId, ref: 'LoyaltyBadgeOffer', default: null },
+      badgeId: { type: mongoose.Schema.Types.ObjectId, ref: 'LoyaltyBadge', default: null },
+      badgeName: { type: String, default: null },
+      title: { type: String, default: null },
+      offerType: {
+        type: String,
+        enum: ['percentage_discount', 'fixed_discount', 'free_gift', 'free_shipping', 'bonus_points', null],
+        default: null
+      },
+      discountInr: { type: Number, default: 0, min: 0 },
+      freeShippingInr: { type: Number, default: 0, min: 0 },
+      bonusPoints: { type: Number, default: 0, min: 0 },
+      giftSnapshot: {
+        giftProductId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', default: null },
+        giftVariantId: { type: mongoose.Schema.Types.ObjectId, default: null },
+        giftTitle: { type: String, default: '' },
+        giftDescription: { type: String, default: '' },
+        giftImageUrl: { type: String, default: '' }
+      },
+      claimId: { type: mongoose.Schema.Types.ObjectId, ref: 'LoyaltyBadgeOfferClaim', default: null }
     },
 
     /** Snapshot from checkout quote — quote courier at order time */

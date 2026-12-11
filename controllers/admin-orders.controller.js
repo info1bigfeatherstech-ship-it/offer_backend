@@ -7,6 +7,7 @@ const {
   resolveDateRange,
   buildScopedDateMatch,
   buildSearchFilter,
+  attachDropshipperSummaries,
   buildBucketMatch,
   mergeFilters,
   aggregateSummary,
@@ -20,6 +21,7 @@ const {
   PACKING_VIEWER_BUCKETS,
   shouldHideOrdersRevenueRequest
 } = require('../utils/adminOrderRoles');
+const { getAdminStorefrontLabel } = require('../utils/adminOrderScope');
 
 function sendError(res, err, fallbackMessage) {
   const status = err.statusCode && Number.isFinite(err.statusCode) ? err.statusCode : 500;
@@ -170,7 +172,8 @@ exports.getOrdersList = async (req, res) => {
 
     const scopeMatch = withPackingViewerScope(req, req.adminScope?.orderMatch || {});
     const dateScopeMatch = buildScopedDateMatch(range.from, range.to, scopeMatch);
-    const search = await buildSearchFilter(searchRaw);
+    const storefrontScope = getAdminStorefrontLabel(req);
+    const search = await buildSearchFilter(searchRaw, { storefront: storefrontScope });
 
     const packingViewer = isPackingViewerRequest(req);
     let bucket = {};
@@ -281,6 +284,10 @@ exports.getOrdersList = async (req, res) => {
     }
 
     await backfillShiprocketPickupIdsForListPage(orders, { max: 20 });
+
+    if (storefrontScope === 'dropship') {
+      await attachDropshipperSummaries(orders);
+    }
 
     const rows = orders.map((doc) => mapOrderRow(doc));
 

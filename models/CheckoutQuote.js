@@ -6,6 +6,43 @@ const checkoutQuoteSchema = new mongoose.Schema(
     addressId: { type: mongoose.Schema.Types.ObjectId, ref: 'Address', required: true },
     postalCode: { type: String, required: true },
     couponCodeUpper: { type: String, default: '' },
+    referralCodeUpper: { type: String, default: '' },
+    appliedReferral: {
+      code: { type: String, default: null },
+      referralCodeId: { type: mongoose.Schema.Types.ObjectId, ref: 'ReferralCode', default: null },
+      ownerUserId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      discountInr: { type: Number, default: 0, min: 0 },
+      discountType: { type: String, enum: ['percentage', 'fixed', null], default: null },
+      discountValue: { type: Number, default: 0 },
+      rewardPoints: { type: Number, default: 0, min: 0 }
+    },
+    loyaltyPointsRedeemed: { type: Number, default: 0, min: 0 },
+    loyaltyDiscount: { type: Number, default: 0, min: 0 },
+    /** Credit Points (store credit) redemption — mutually exclusive with coupon/referral/badge/loyalty */
+    creditPointsRedeemed: { type: Number, default: 0, min: 0 },
+    creditDiscount: { type: Number, default: 0, min: 0 },
+    badgeOfferId: { type: mongoose.Schema.Types.ObjectId, ref: 'LoyaltyBadgeOffer', default: null },
+    appliedBadgeOffer: {
+      offerId: { type: mongoose.Schema.Types.ObjectId, ref: 'LoyaltyBadgeOffer', default: null },
+      badgeId: { type: mongoose.Schema.Types.ObjectId, ref: 'LoyaltyBadge', default: null },
+      badgeName: { type: String, default: null },
+      title: { type: String, default: null },
+      offerType: {
+        type: String,
+        enum: ['percentage_discount', 'fixed_discount', 'free_gift', 'free_shipping', 'bonus_points', null],
+        default: null
+      },
+      discountInr: { type: Number, default: 0, min: 0 },
+      freeShippingInr: { type: Number, default: 0, min: 0 },
+      bonusPoints: { type: Number, default: 0, min: 0 },
+      giftSnapshot: {
+        giftProductId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', default: null },
+        giftVariantId: { type: mongoose.Schema.Types.ObjectId, default: null },
+        giftTitle: { type: String, default: '' },
+        giftDescription: { type: String, default: '' },
+        giftImageUrl: { type: String, default: '' }
+      }
+    },
     cartFingerprint: { type: String, required: true, index: true },
     userType: { type: String, enum: ['normal', 'wholesaler'], required: true },
 

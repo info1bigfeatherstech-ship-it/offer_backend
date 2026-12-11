@@ -12,11 +12,37 @@ const {
   normalizeProductCode
 } = require('./dropshipCatalog');
 
-const { resolveVariantShipping } = require('../../utils/variantCatalogFields');
-
 function safeNumber(value, fallback = null) {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Dropship display shipping — real catalog values only.
+ * Does NOT invent 0.5kg / 1cm defaults (those are for checkout weight math).
+ */
+function shippingForDropshipDisplay(variant, product) {
+  const fromVariant = variant?.shipping;
+  const fromProduct = product?.shipping;
+  const pick = (raw) => {
+    if (!raw || typeof raw !== 'object') return null;
+    const weight = safeNumber(raw.weight ?? raw.weightKg, null);
+    const dims = raw.dimensions && typeof raw.dimensions === 'object' ? raw.dimensions : raw;
+    const length = safeNumber(dims.length ?? dims.lengthCm, null);
+    const width = safeNumber(dims.width ?? dims.widthCm, null);
+    const height = safeNumber(dims.height ?? dims.heightCm, null);
+    if (weight == null && length == null && width == null && height == null) return null;
+    return {
+      weight: weight != null && weight > 0 ? weight : null,
+      dimensions: {
+        length: length != null && length > 0 ? length : null,
+        width: width != null && width > 0 ? width : null,
+        height: height != null && height > 0 ? height : null
+      }
+    };
+  };
+  // Prefer product-level shipping for primary catalog truth (admin Edit Product form)
+  return pick(fromProduct) || pick(fromVariant) || null;
 }
 
 function pickImages(variant, product) {
@@ -116,17 +142,17 @@ function serializeDropshipperVariant(variant, product, { detailed = false } = {}
 
   if (!detailed) return base;
 
-  const shipping = resolveVariantShipping(variant, product) || {};
+  const shipping = shippingForDropshipDisplay(variant, product) || {};
   return {
     ...base,
     description,
     imageDetails: images,
     shipping: {
-      weight: safeNumber(shipping.weight, null),
+      weight: shipping.weight != null ? shipping.weight : null,
       dimensions: {
-        length: safeNumber(shipping.dimensions?.length, null),
-        width: safeNumber(shipping.dimensions?.width, null),
-        height: safeNumber(shipping.dimensions?.height, null)
+        length: shipping.dimensions?.length != null ? shipping.dimensions.length : null,
+        width: shipping.dimensions?.width != null ? shipping.dimensions.width : null,
+        height: shipping.dimensions?.height != null ? shipping.dimensions.height : null
       }
     },
     hsnCode: product.hsnCode || null,
@@ -142,10 +168,10 @@ function serializeDropshipperVariant(variant, product, { detailed = false } = {}
       attributes: base.attributes,
       images: images.map((img) => ({ url: img.url, altText: img.altText })),
       shipping: {
-        weightKg: safeNumber(shipping.weight, null),
-        lengthCm: safeNumber(shipping.dimensions?.length, null),
-        widthCm: safeNumber(shipping.dimensions?.width, null),
-        heightCm: safeNumber(shipping.dimensions?.height, null)
+        weightKg: shipping.weight != null ? shipping.weight : null,
+        lengthCm: shipping.dimensions?.length != null ? shipping.dimensions.length : null,
+        widthCm: shipping.dimensions?.width != null ? shipping.dimensions.width : null,
+        heightCm: shipping.dimensions?.height != null ? shipping.dimensions.height : null
       }
     }
   };
@@ -160,6 +186,18 @@ function serializeDropshipperProductCard(product) {
 
   const minPrice = Math.min(...variants.map((v) => v.dropshipPrice));
   const maxPrice = Math.max(...variants.map((v) => v.dropshipPrice));
+  const suggestedRetailPrice = Math.max(
+    0,
+    ...variants.map((v) => safeNumber(v.suggestedRetailPrice, 0) || 0)
+  );
+  const bestMargin = Math.max(
+    0,
+    ...variants.map((v) => {
+      const retail = safeNumber(v.suggestedRetailPrice, 0) || 0;
+      const cost = safeNumber(v.dropshipPrice, 0) || 0;
+      return retail > 0 ? retail - cost : 0;
+    })
+  );
 
   return {
     id: String(product._id),
@@ -177,8 +215,13 @@ function serializeDropshipperProductCard(product) {
     thumbnail: variants[0]?.thumbnail || null,
     dropshipPriceMin: minPrice,
     dropshipPriceMax: maxPrice,
+    /** Best MSRP among listed variants — used for margin sort / FE MSRP. */
+    suggestedRetailPrice: suggestedRetailPrice > 0 ? suggestedRetailPrice : null,
+    bestMargin,
     variantCount: variants.length,
-    variants
+    variants,
+    createdAt: product.createdAt || null,
+    updatedAt: product.updatedAt || null
   };
 }
 

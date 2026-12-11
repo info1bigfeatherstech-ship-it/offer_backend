@@ -16,7 +16,8 @@ const Address = require('../models/Address');
 const logger = require('../utils/logger');
 const {
   validatePhysicalAddressForSave,
-  validatePersonFullName
+  validatePersonFullName,
+  stripEmptyLegacyAddressFields
 } = require('../utils/addressValidation');
 const { computeLocalAddressQuality } = require('./addressIntelligence.service');
 const {
@@ -448,6 +449,8 @@ async function previewOrApplyPendingAddressEdit(opts) {
       savedFields[key] = validated.data[key];
     }
   }
+  // Do not wipe legacy structured fields on the saved Address book with empty strings.
+  stripEmptyLegacyAddressFields(savedFields);
   const savedAddressUpdated = await maybeUpdateSavedAddressFields({
     order,
     orderId,

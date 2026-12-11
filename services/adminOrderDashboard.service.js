@@ -167,13 +167,17 @@ function buildScopedDateMatch(from, to, scopeMatch = {}) {
 
 /**
  * @param {string | undefined} search
+ * @param {{ storefront?: string }} [options]
  * @returns {object | null}
  */
-async function buildSearchFilter(search) {
+async function buildSearchFilter(search, options = {}) {
   const raw = String(search || '').trim();
   if (!raw) return null;
   const safe = escapeRegex(raw);
   const digits = raw.replace(/\D/g, '');
+  const storefront = String(options.storefront || '')
+    .toLowerCase()
+    .trim();
 
   let matchedProductIds = [];
   try {
@@ -215,7 +219,99 @@ async function buildSearchFilter(search) {
       { 'addressSnapshot.phoneNumber': { $regex: digitsSafe, $options: 'i' } }
     );
   }
+
+  // Dropship panel: also match partner business/full name, email, phone, and order ref.
+  if (storefront === 'dropship') {
+    or.push(
+      { 'dropshipMeta.ref': { $regex: safe, $options: 'i' } },
+      { 'dropshipMeta.customerName': { $regex: safe, $options: 'i' } },
+      { 'dropshipMeta.customerPhone': { $regex: safe, $options: 'i' } }
+    );
+    try {
+      const Dropshipper = require('../dropshipper/models/Dropshipper');
+      const partnerFilter = {
+        $or: [
+          { fullName: { $regex: safe, $options: 'i' } },
+          { businessName: { $regex: safe, $options: 'i' } },
+          { email: { $regex: safe, $options: 'i' } }
+        ]
+      };
+      if (digits.length >= 4) {
+        const digitsSafe = escapeRegex(digits);
+        partnerFilter.$or.push(
+          { phone: { $regex: digitsSafe, $options: 'i' } },
+          { whatsappNumber: { $regex: digitsSafe, $options: 'i' } }
+        );
+      }
+      const partners = await Dropshipper.find(partnerFilter, '_id').limit(100).lean();
+      if (partners.length) {
+        or.push({
+          'dropshipMeta.dropshipperId': { $in: partners.map((p) => p._id) }
+        });
+      }
+    } catch (err) {
+      const logger = require('../utils/logger');
+      logger.error('Failed to search dropshippers for order filter', err);
+    }
+  }
+
   return { $or: or };
+}
+
+/**
+ * Batch-attach partner summary onto lean order docs (mutates in place).
+ * @param {object[]} orders
+ */
+async function attachDropshipperSummaries(orders) {
+  if (!Array.isArray(orders) || !orders.length) return orders;
+  const ids = [];
+  const seen = new Set();
+  for (const o of orders) {
+    if (String(o?.storefront || '').toLowerCase() !== 'dropship') continue;
+    const id = o?.dropshipMeta?.dropshipperId;
+    if (!id) continue;
+    const key = String(id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ids.push(id);
+  }
+  if (!ids.length) return orders;
+
+  let byId = new Map();
+  try {
+    const Dropshipper = require('../dropshipper/models/Dropshipper');
+    const partners = await Dropshipper.find(
+      { _id: { $in: ids } },
+      'fullName businessName email phone status'
+    ).lean();
+    byId = new Map(partners.map((p) => [String(p._id), p]));
+  } catch (err) {
+    const logger = require('../utils/logger');
+    logger.error('Failed to attach dropshipper summaries', err);
+    return orders;
+  }
+
+  for (const o of orders) {
+    if (String(o?.storefront || '').toLowerCase() !== 'dropship') continue;
+    const partner = byId.get(String(o?.dropshipMeta?.dropshipperId || ''));
+    // Prefer dropshipper person name for admin ops; business is secondary.
+    const displayName =
+      String(partner?.fullName || '').trim() ||
+      String(partner?.businessName || '').trim() ||
+      '';
+    o._dropshipperSummary = partner
+      ? {
+          id: String(partner._id),
+          businessName: String(partner.businessName || '').trim() || null,
+          fullName: String(partner.fullName || '').trim() || null,
+          email: String(partner.email || '').trim() || null,
+          phone: String(partner.phone || '').trim() || null,
+          status: partner.status || null,
+          displayName: displayName || null
+        }
+      : null;
+  }
+  return orders;
 }
 
 /**
@@ -644,7 +740,19 @@ function mapOrderRow(order) {
     riskFlags: fulfillmentUi.riskFlags || {},
     externalLinks: fulfillmentUi.externalLinks || {},
     syncHealth: fulfillmentUi.syncHealth || 'unknown',
-    fulfillmentPaymentGate: rowBase.fulfillmentPaymentGate
+    fulfillmentPaymentGate: rowBase.fulfillmentPaymentGate,
+    storefront: o.storefront || 'ecomm',
+    dropshipMeta: o.dropshipMeta
+      ? {
+          ref: o.dropshipMeta.ref || null,
+          dropshipperId: o.dropshipMeta.dropshipperId
+            ? String(o.dropshipMeta.dropshipperId)
+            : null,
+          customerName: o.dropshipMeta.customerName || null,
+          customerPhone: o.dropshipMeta.customerPhone || null
+        }
+      : null,
+    dropshipper: o._dropshipperSummary || null
   };
 }
 
@@ -652,6 +760,7 @@ module.exports = {
   resolveDateRange,
   buildScopedDateMatch,
   buildSearchFilter,
+  attachDropshipperSummaries,
   buildBucketMatch,
   mergeFilters,
   aggregateSummary,

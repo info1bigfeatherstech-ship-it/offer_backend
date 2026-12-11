@@ -25,6 +25,7 @@ const {
   getAdminReturnRequest,
   adminDecideReturnRequest,
   adminInitiateReturnRefund,
+  adminInitiateReturnCreditPoints,
   sendReturnChatMessage,
   getReturnChat,
   closeReturnChatSession
@@ -84,6 +85,12 @@ router.get('/admin/returns/requests/:orderId', ...adminOrderStaff, getAdminRetur
 router.post('/admin/returns/requests/:orderId/decision', ...adminOrderStaff, adminDecideReturnRequest);
 
 router.post('/admin/returns/requests/:orderId/refund', ...adminOrderStaff, adminInitiateReturnRefund);
+
+router.post(
+  '/admin/returns/requests/:orderId/credit-points',
+  ...adminOrderStaff,
+  adminInitiateReturnCreditPoints
+);
 
 router.post('/admin/returns/requests/:orderId/chat', ...adminOrderStaff, sendReturnChatMessage);
 

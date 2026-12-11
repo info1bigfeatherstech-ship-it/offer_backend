@@ -827,6 +827,11 @@ async function previewOrApplyPendingOrderEdit(opts) {
     order.markModified('adminEditHistory');
 
     await order.save();
+    const orderLoyaltyReferralLifecycle = require('./orderLoyaltyReferralLifecycle.service');
+    await orderLoyaltyReferralLifecycle.onOrderCancelledOrFailed(order, {
+      reason: 'admin_amended_empty',
+      persistOrder: true
+    });
     const hold = readHold(order);
     if (hold.inventoryReserved || hold.source === 'inventory' || hold.source === 'hybrid') {
       await releaseOrderStockHold(order);

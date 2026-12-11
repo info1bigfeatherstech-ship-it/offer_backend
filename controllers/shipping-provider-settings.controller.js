@@ -138,7 +138,8 @@ exports.getShipmozoLabelSettings = async (req, res) => {
     );
     data.pickupIdentity = {
       name: pickup?.name || '',
-      source: pickup?.source || 'env'
+      source: pickup?.source || 'admin_blank',
+      warehouseName: pickup?.warehouseName || ''
     };
     return res.json({ success: true, data });
   } catch (error) {
@@ -161,7 +162,8 @@ exports.updateShipmozoLabelSettings = async (req, res) => {
     );
     data.pickupIdentity = {
       name: pickup?.name || '',
-      source: pickup?.source || 'env'
+      source: pickup?.source || 'admin_blank',
+      warehouseName: pickup?.warehouseName || ''
     };
     return res.json({
       success: true,
@@ -192,8 +194,14 @@ exports.previewShipmozoLabelSettings = async (req, res) => {
         resolveWarehouseSfForPickup(storefront),
         settings.pickup?.sellerName
       );
-      if (pickup?.name) {
-        vm.pickup = { ...vm.pickup, ...pickup };
+      if (pickup) {
+        // Always apply admin-controlled name (blank = address only) + live warehouse address.
+        vm.pickup = {
+          ...vm.pickup,
+          ...pickup,
+          name: String(settings.pickup?.sellerName || '').trim(),
+          lines: Array.isArray(pickup.lines) && pickup.lines.length ? pickup.lines : vm.pickup.lines
+        };
         vm.rto = vm.pickup;
       }
     } catch {
@@ -234,7 +242,8 @@ exports.uploadShipmozoLabelLogo = async (req, res) => {
         logoPublicId: result.logoPublicId,
         pickupIdentity: {
           name: pickup?.name || '',
-          source: pickup?.source || 'env'
+          source: pickup?.source || 'admin_blank',
+          warehouseName: pickup?.warehouseName || ''
         }
       }
     });
@@ -263,7 +272,8 @@ exports.removeShipmozoLabelLogo = async (req, res) => {
         settings: result.settings,
         pickupIdentity: {
           name: pickup?.name || '',
-          source: pickup?.source || 'env'
+          source: pickup?.source || 'admin_blank',
+          warehouseName: pickup?.warehouseName || ''
         }
       }
     });

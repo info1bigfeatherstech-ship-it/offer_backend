@@ -20,6 +20,7 @@ const authController = require('../controllers/auth.controller');
 const serviceabilityController = require('../controllers/serviceability.controller');
 const catalogController = require('../controllers/catalog.controller');
 const orderController = require('../controllers/order.controller');
+const partnerDashboardController = require('../controllers/partnerDashboard.controller');
 
 function proofUpload(req, res, next) {
   uploadWholesalerProofs(req, res, (err) => {
@@ -44,14 +45,23 @@ router.post('/auth/activate/complete', authController.completeActivation);
 router.post('/auth/login', authController.login);
 router.post('/auth/refresh', authController.refresh);
 
+// Logout is public so an expired access JWT can still clear the httpOnly refresh cookie.
+router.post('/auth/logout', authController.logout);
+
 // Dropshipper JWT (subscription may be expired)
 router.get('/auth/me', requireDropshipperAccess, authController.me);
-router.post('/auth/logout', requireDropshipperAccess, authController.logout);
 router.get('/auth/renew/quote', requireDropshipperAccess, authController.renewQuote);
 router.post('/auth/renew/create-payment', requireDropshipperAccess, authController.renewCreatePayment);
 router.post('/auth/renew/verify-payment', requireDropshipperAccess, authController.renewVerifyPayment);
 
 router.use(requireDropshipperAccess, requireActiveSubscription);
+
+// Partner self-serve profile / analytics / customers (active subscription)
+router.get('/me/profile', partnerDashboardController.getProfile);
+router.get('/me/analytics', partnerDashboardController.getAnalytics);
+router.get('/customers/search', partnerDashboardController.searchCustomers);
+router.get('/customers', partnerDashboardController.listCustomers);
+router.get('/customers/:id', partnerDashboardController.getCustomer);
 
 // Serviceability
 router.post('/serviceability/check', serviceabilityController.checkServiceability);
@@ -59,6 +69,7 @@ router.post('/serviceability/check', serviceabilityController.checkServiceabilit
 // Catalog
 router.get('/catalog/products', catalogController.listProducts);
 router.get('/catalog/products/:slug', catalogController.getProductBySlug);
+router.get('/catalog/image-proxy', catalogController.proxyCatalogImage);
 router.get(
   '/catalog/variants/:productCode/download-pack',
   catalogController.getVariantDownloadPack

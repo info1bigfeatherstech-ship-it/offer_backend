@@ -211,6 +211,12 @@ function warehouseApiName(wh) {
   ).trim();
 }
 
+/**
+ * Resolve return/pickup address from warehouse settings.
+ * Printed "Shipped By" name is always admin-controlled via settings.pickup.sellerName:
+ * - non-empty → that name
+ * - empty → no name line (address only), even if Shipmozo warehouse has a name
+ */
 async function resolvePickupWarehouse(storefront, sellerNameOverride) {
   const override = String(sellerNameOverride || '').trim();
   const envName = String(process.env.STORE_LEGAL_NAME || process.env.STORE_NAME || 'Seller').trim();
@@ -237,13 +243,13 @@ async function resolvePickupWarehouse(storefront, sellerNameOverride) {
         }
       }
       const shipmozoName = warehouseApiName(wh);
-      let name = envName;
+      let warehouseName = envName;
       let source = 'env';
       if (shipmozoName) {
-        name = shipmozoName;
+        warehouseName = shipmozoName;
         source = 'shipmozo';
       } else if (title) {
-        name = title;
+        warehouseName = title;
         source = 'settings';
       }
       const phone = String(wh?.phone || process.env.STORE_PHONE || '').replace(/\D/g, '').slice(-10);
@@ -258,49 +264,69 @@ async function resolvePickupWarehouse(storefront, sellerNameOverride) {
         lines.push(String(process.env.STORE_ADDRESS).trim());
       }
       base = {
-        name,
+        name: warehouseName,
         phone,
         lines,
         pincode: wh?.pincode || pickupPincode || '',
-        source
+        source,
+        warehouseName
       };
       warehouseCache.set(cacheKey, { at: Date.now(), value: base });
     }
-    if (base.source !== 'shipmozo' && override) {
-      return { ...base, name: override, source: 'override' };
-    }
-    return base;
+    // Admin sellerName always wins for the printed name (blank = omit name).
+    return {
+      ...base,
+      name: override,
+      source: override ? 'override' : 'admin_blank',
+      warehouseName: base.warehouseName || base.name || ''
+    };
   } catch (err) {
     logger.warn('resolvePickupWarehouse failed', { message: err?.message });
     return {
-      name: override || envName,
+      name: override,
       phone: String(process.env.STORE_PHONE || '').replace(/\D/g, '').slice(-10),
       lines: [String(process.env.STORE_ADDRESS || '').trim()].filter(Boolean),
       pincode: String(process.env.STORE_PINCODE || '').trim(),
-      source: override ? 'override' : 'env'
+      source: override ? 'override' : 'admin_blank',
+      warehouseName: envName
     };
   }
 }
 
-function buildLineItems(order, productsCfg) {
+/**
+ * Line prices for the label come from the order snapshot only (never live catalog MRP).
+ * Dropship orders freeze dropshipBase into priceSnapshot.base/sale/total at create time.
+ */
+function buildLineItems(order, productsCfg, storefront) {
   const max = productsCfg.showAllItems
     ? 40
     : Math.max(1, Number(productsCfg.maxLineItems) || 10);
   const items = Array.isArray(order?.items) ? order.items : [];
   const nameMax = Number(productsCfg.trimProductNameUpto) || 10;
   const skuMax = Number(productsCfg.trimSkuUpto) || 10;
+  const isDropship =
+    String(storefront || order?.storefront || '').toLowerCase().trim() === 'dropship';
   const lines = [];
   let totalQty = 0;
   for (const item of items) {
     const qty = Math.max(0, Number(item.quantity) || 0);
     totalQty += qty;
     if (lines.length >= max) continue;
+    const snap = item.priceSnapshot && typeof item.priceSnapshot === 'object' ? item.priceSnapshot : {};
+    const totalRaw = Number(snap.total);
+    const unitFromTotal = qty > 0 && Number.isFinite(totalRaw) ? totalRaw / qty : 0;
+    // Dropship: prefer explicit dropship fields, then frozen sale/base (set to dropshipBase at order create).
     const unit = roundMoney2(
-      qty > 0
-        ? (Number(item.priceSnapshot?.total) || 0) / qty
-        : Number(item.priceSnapshot?.sale || item.priceSnapshot?.base) || 0
+      unitFromTotal ||
+        Number(snap.dropshipBase) ||
+        Number(snap.dropship) ||
+        Number(snap.sale) ||
+        Number(snap.base) ||
+        0
     );
-    const total = roundMoney2(Number(item.priceSnapshot?.total) || unit * qty);
+    const total = roundMoney2(
+      Number.isFinite(totalRaw) && totalRaw > 0 ? totalRaw : unit * qty
+    );
     lines.push({
       name: trimText(resolveProductName(item), nameMax),
       sku: trimText(resolveSku(item), skuMax),
@@ -308,7 +334,7 @@ function buildLineItems(order, productsCfg) {
       price: unit,
       total,
       hsn: String(item.hsnCode || '').trim(),
-      discount: roundMoney2(Number(item.priceSnapshot?.discount) || 0)
+      discount: isDropship ? 0 : roundMoney2(Number(snap.discount) || 0)
     });
   }
   return { lines, totalQty, hiddenCount: Math.max(0, items.length - lines.length) };
@@ -326,7 +352,7 @@ async function buildLabelViewModel(order, settingsPatch) {
   const pay = paymentAndCollectable(order);
   const pack = dimsAndWeight(order);
   const pickup = await resolvePickupWarehouse(warehouseSf, settings.pickup?.sellerName);
-  const { lines, totalQty, hiddenCount } = buildLineItems(order, settings.products);
+  const { lines, totalQty, hiddenCount } = buildLineItems(order, settings.products, storefront);
   const awb = String(order?.shipmentInfo?.awbCode || order?.shipmentInfo?.trackingNumber || '').trim();
   const shipmentId = String(
     order?.shipmentInfo?.shipmozoOrderId ||
@@ -402,15 +428,33 @@ const SAMPLE_ITEMS = [
   { name: 'LED Desk Lamp Adjustable Brightness', sku: 'SKU-4455-1', qty: 1, price: 1550, total: 1550, hsn: '94054020', discount: 0 }
 ];
 
-function buildSampleLineItems(settings) {
+/** Dropship preview uses dropship-style unit prices (not ecomm sale/MRP samples). */
+const SAMPLE_DROPSHIP_ITEMS = [
+  { name: 'SP 312 Wireless Bluetooth Speaker', sku: 'SKU-2734-1', qty: 1, price: 420, total: 420, hsn: '85182200', discount: 0 },
+  { name: 'Portable Mini Hair Dryer 1800W', sku: 'SKU-2823-1', qty: 1, price: 310, total: 310, hsn: '85163200', discount: 0 },
+  { name: 'Migraine Relief Head Massager', sku: 'SKU-2682-1', qty: 2, price: 185, total: 370, hsn: '90191090', discount: 0 },
+  { name: '3 in 1 Multi Charging Cable', sku: 'SKU-2659-1', qty: 1, price: 95, total: 95, hsn: '85444900', discount: 0 },
+  { name: 'Travel Neck Pillow Memory Foam', sku: 'SKU-0643-1', qty: 1, price: 140, total: 140, hsn: '94049090', discount: 0 },
+  { name: '2-in-1 Bedside Lamp with Wireless Charger', sku: 'SKU-0057-1', qty: 1, price: 480, total: 480, hsn: '94054090', discount: 0 },
+  { name: 'Neev Electra Smart Watch Band', sku: 'SKU-0004-1', qty: 1, price: 220, total: 220, hsn: '91021200', discount: 0 },
+  { name: 'Premium Stainless Steel Water Bottle 1L', sku: 'SKU-1188-1', qty: 2, price: 110, total: 220, hsn: '73239390', discount: 0 },
+  { name: 'Organic Bamboo Toothbrush Set of 4', sku: 'SKU-3021-1', qty: 1, price: 75, total: 75, hsn: '96032100', discount: 0 },
+  { name: 'LED Desk Lamp Adjustable Brightness', sku: 'SKU-4455-1', qty: 1, price: 350, total: 350, hsn: '94054020', discount: 0 }
+];
+
+function buildSampleLineItems(settings, storefront) {
   const p = settings.products || {};
   const nameMax = Number(p.trimProductNameUpto) || 999;
   const skuMax = Number(p.trimSkuUpto) || 999;
+  const source =
+    String(storefront || '').toLowerCase().trim() === 'dropship'
+      ? SAMPLE_DROPSHIP_ITEMS
+      : SAMPLE_ITEMS;
   const maxItems = p.showAllItems
-    ? SAMPLE_ITEMS.length
+    ? source.length
     : Math.max(1, Number(p.maxLineItems) || 5);
-  const visible = SAMPLE_ITEMS.slice(0, maxItems);
-  const hiddenCount = Math.max(0, SAMPLE_ITEMS.length - visible.length);
+  const visible = source.slice(0, maxItems);
+  const hiddenCount = Math.max(0, source.length - visible.length);
   const lines = visible.map((item) => ({
     ...item,
     name: trimText(item.name, nameMax),
@@ -429,6 +473,20 @@ function buildSampleViewModel(settingsPatch, storefront) {
   const sampleOrderId =
     sf === 'wholesale' ? 'OWB-WH-865438' : sf === 'dropship' ? 'OWB-DS-865438' : 'OWB-ECOMM-865438';
   const sampleShipmentId = '86543821';
+  const sampleLines = buildSampleLineItems(settings, sf);
+  const sampleOrderTotal = roundMoney2(
+    sampleLines.lines.reduce((sum, l) => sum + (Number(l.total) || 0), 0)
+  );
+  // Preview mirrors print rules: admin sellerName only (blank = address only).
+  const shippedByName = String(settings.pickup?.sellerName || '').trim();
+  const pickupLines =
+    sf === 'dropship'
+      ? [
+          'Block no. 277/553, Opp Nanik Residency',
+          'Near Sambhaji Chowk, Satya Sai School',
+          'Ulhasnagar, Greater Thane, Maharashtra, 421004'
+        ]
+      : ['Sunshine Plaza, Sector 12', 'Near Main Road', 'Gurgaon, Haryana, 122018'];
   return {
     settings,
     storefront: sf,
@@ -441,25 +499,26 @@ function buildSampleViewModel(settingsPatch, storefront) {
     shipToName: 'John Wick',
     shipToLines: ['221B Baker Street', 'Connaught Place', 'New Delhi, Delhi, 110001', 'India'],
     shipToPhone: '9999999999',
-    paymentMode: 'COD',
-    collectable: 2000.6,
-    orderTotal: 1000,
+    paymentMode: sf === 'dropship' ? 'Prepaid' : 'COD',
+    collectable: sf === 'dropship' ? 0 : 2000.6,
+    orderTotal: sampleOrderTotal,
     shippingCharges: 0,
     dimensionText: '10x10x10',
     weightText: '1.5 kg',
     routingCode: 'DEL/UKH',
     rtoRoutingCode: 'DEL/UEY',
     pickup: {
-      name: 'Manish Hasmukh Mehta',
+      name: shippedByName,
       phone: '9001234567',
-      lines: ['Sunshine Plaza, Sector 12', 'Near Main Road', 'Gurgaon, Haryana, 122018'],
-      pincode: '122018'
+      lines: pickupLines,
+      pincode: sf === 'dropship' ? '421004' : '122018',
+      source: shippedByName ? 'override' : 'admin_blank'
     },
     rto: {
-      name: 'Manish Hasmukh Mehta',
+      name: shippedByName,
       phone: '9001234567',
-      lines: ['Sunshine Plaza, Sector 12', 'Gurgaon, Haryana, 122018'],
-      pincode: '122018'
+      lines: pickupLines,
+      pincode: sf === 'dropship' ? '421004' : '122018'
     },
     supportEmail: settings.support.email,
     supportMobile: settings.support.mobile,
@@ -467,7 +526,7 @@ function buildSampleViewModel(settingsPatch, storefront) {
     invoiceDate: '2025/01/03',
     orderDate: '2025/01/01',
     ewayBill: '1234567890',
-    ...buildSampleLineItems(settings),
+    ...sampleLines,
     gstin: settings.pickup.gstin,
     poweredBy: 'Offer Wale Baba'
   };

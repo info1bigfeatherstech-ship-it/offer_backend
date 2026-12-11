@@ -1,7 +1,8 @@
 const Address = require("../models/Address");
 const {
   validatePhysicalAddressForSave,
-  shouldRunFullAddressValidation
+  shouldRunFullAddressValidation,
+  stripEmptyLegacyAddressFields
 } = require("../utils/addressValidation");
 const {
   resolveCustomerStorefrontFromReq,
@@ -27,11 +28,11 @@ const addAddress = async (req, res) => {
     const candidate = {
       fullName: clean(req.body.fullName),
       phone: clean(req.body.phone),
-      houseNumber: clean(req.body.houseNumber),
-      building: clean(req.body.building),
-      floor: clean(req.body.floor),
-      area: clean(req.body.area),
-      landmark: clean(req.body.landmark),
+      houseNumber: clean(req.body.houseNumber) || "",
+      building: clean(req.body.building) || "",
+      floor: clean(req.body.floor) || "",
+      area: clean(req.body.area) || "",
+      landmark: clean(req.body.landmark) || "",
       addressLine1: clean(req.body.addressLine1),
       addressLine2: clean(req.body.addressLine2),
       city: clean(req.body.city),
@@ -61,8 +62,8 @@ const addAddress = async (req, res) => {
           userId,
           fullName: d.fullName,
           phone: d.phone,
-          houseNumber: d.houseNumber,
-          area: d.area,
+          addressLine1: d.addressLine1,
+          addressLine2: d.addressLine2,
           city: d.city,
           state: d.state,
           postalCode: d.postalCode
@@ -105,10 +106,10 @@ const addAddress = async (req, res) => {
       storefront: normalizeCustomerStorefront(storefront),
       fullName: d.fullName,
       phone: d.phone,
-      houseNumber: d.houseNumber,
+      houseNumber: d.houseNumber || "",
       building: d.building || "",
       floor: d.floor || "",
-      area: d.area,
+      area: d.area || "",
       landmark: d.landmark || "",
       addressLine1: d.addressLine1,
       addressLine2: d.addressLine2,
@@ -226,7 +227,7 @@ const updateAddress = async (req, res) => {
     if (updates.fullName) {
       updates.fullName = clean(updates.fullName);
     }
-    if (updates.houseNumber) {
+    if (updates.houseNumber !== undefined) {
       updates.houseNumber = clean(updates.houseNumber);
     }
     if (updates.building !== undefined) {
@@ -235,7 +236,7 @@ const updateAddress = async (req, res) => {
     if (updates.floor !== undefined) {
       updates.floor = clean(updates.floor);
     }
-    if (updates.area) {
+    if (updates.area !== undefined) {
       updates.area = clean(updates.area);
     }
     if (updates.city) {
@@ -259,6 +260,9 @@ const updateAddress = async (req, res) => {
     if (updates.deliveryInstructions !== undefined) {
       updates.deliveryInstructions = clean(updates.deliveryInstructions);
     }
+
+    // Never wipe legacy structured fields with empty/null from the new simplified form.
+    stripEmptyLegacyAddressFields(updates);
 
     if (updates.isDefault === true || updates.isDefault === "true") {
       await Address.updateMany(
@@ -292,12 +296,15 @@ const updateAddress = async (req, res) => {
           address[key] = updates[key];
         }
       }
+      // Always persist normalized street lines (includes area→Line2 soft prefill).
+      address.addressLine1 = v.addressLine1;
+      address.addressLine2 = v.addressLine2;
     } else {
       const requiredFields = [
         "fullName",
         "phone",
-        "houseNumber",
-        "area",
+        "addressLine1",
+        "addressLine2",
         "city",
         "state",
         "postalCode"

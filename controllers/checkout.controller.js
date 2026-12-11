@@ -66,31 +66,34 @@ async function buildFinalTotals({
   finalUserType,
   storefront,
   couponCode,
+  referralCode = null,
+  badgeOfferId = null,
+  userId = null,
+  loyaltyPointsToRedeem = 0,
+  creditPointsToRedeem = 0,
   paymentMethodHint,
   req,
   shiprocketPricingMode = 'online',
   advancePercentForBalanceCod = null
 }) {
   if (allowDemoMockShipping(req)) {
-    const evaluated = await evaluateCartForCheckout(cartDoc, finalUserType, null, storefront);
-    const { discount, appliedCouponCode } = await resolveCouponDiscount(
-      couponCode,
-      evaluated.subtotal,
+    const mockDeliveryCharges = roundMoney2(35 + Math.floor(Math.random() * 56));
+    return computeCheckoutTotals({
+      cart: cartDoc,
+      postalCode: pin,
       finalUserType,
-      null,
-      { consumeUsage: false }
-    );
-    const deliveryCharges = roundMoney2(35 + Math.floor(Math.random() * 56));
-    const tax = calculateTax(evaluated.lines);
-    const totalAmount = roundMoney2(evaluated.subtotal + deliveryCharges + tax - discount);
-    return {
-      ...evaluated,
-      discount,
-      appliedCouponCode,
-      deliveryCharges,
-      tax,
-      totalAmount,
-      deliveryMeta: {
+      storefront,
+      couponCode,
+      referralCode,
+      badgeOfferId,
+      userId,
+      loyaltyPointsToRedeem,
+      creditPointsToRedeem,
+      session: null,
+      consumeCoupon: false,
+      codAmountForShiprocket: 0,
+      deliveryChargesOverride: mockDeliveryCharges,
+      deliveryMetaOverride: {
         estimatedDays: String(2 + Math.floor(Math.random() * 3)) + '-5',
         courierName: 'Demo courier (Shiprocket off)',
         courierCompanyId: null,
@@ -98,7 +101,7 @@ async function buildFinalTotals({
         codAvailable: true,
         mock: true
       }
-    };
+    });
   }
 
   let last = await computeCheckoutTotals({
@@ -107,6 +110,11 @@ async function buildFinalTotals({
     finalUserType,
     storefront,
     couponCode,
+    referralCode,
+    badgeOfferId,
+    userId,
+    loyaltyPointsToRedeem,
+    creditPointsToRedeem,
     session: null,
     consumeCoupon: false,
     codAmountForShiprocket: 0
@@ -114,13 +122,18 @@ async function buildFinalTotals({
 
   if (shiprocketPricingMode === 'cod_full') {
     for (let i = 0; i < 2; i++) {
-      const codVal = roundMoney2(last.subtotal + last.tax - last.discount + last.deliveryCharges);
+      const codVal = roundMoney2(last.totalAmount);
       last = await computeCheckoutTotals({
         cart: cartDoc,
         postalCode: pin,
         finalUserType,
         storefront,
         couponCode,
+        referralCode,
+        badgeOfferId,
+        userId,
+        loyaltyPointsToRedeem,
+        creditPointsToRedeem,
         session: null,
         consumeCoupon: false,
         codAmountForShiprocket: codVal
@@ -135,7 +148,7 @@ async function buildFinalTotals({
       throw err;
     }
     for (let i = 0; i < 2; i++) {
-      const totalInr = roundMoney2(last.subtotal + last.tax - last.discount + last.deliveryCharges);
+      const totalInr = roundMoney2(last.totalAmount);
       const advInrRaw = roundMoney2((totalInr * pct) / 100);
       const advInr = Math.max(1, Math.min(roundMoney2(totalInr - 0.01), advInrRaw));
       const balanceCod = roundMoney2(totalInr - advInr);
@@ -145,6 +158,11 @@ async function buildFinalTotals({
         finalUserType,
         storefront,
         couponCode,
+        referralCode,
+        badgeOfferId,
+        userId,
+        loyaltyPointsToRedeem,
+        creditPointsToRedeem,
         session: null,
         consumeCoupon: false,
         codAmountForShiprocket: balanceCod
@@ -179,6 +197,10 @@ exports.quoteCheckout = async (req, res) => {
     const {
       addressId,
       couponCode,
+      referralCode,
+      badgeOfferId,
+      loyaltyPointsToRedeem = 0,
+      creditPointsToRedeem = 0,
       paymentMethodHint,
       paymentPlan,
       paymentAdvancePercent,
@@ -306,6 +328,11 @@ exports.quoteCheckout = async (req, res) => {
       finalUserType,
       storefront,
       couponCode,
+      referralCode,
+      badgeOfferId,
+      userId,
+      loyaltyPointsToRedeem,
+      creditPointsToRedeem,
       paymentMethodHint,
       req,
       shiprocketPricingMode,
@@ -315,6 +342,7 @@ exports.quoteCheckout = async (req, res) => {
     const fp = cartFingerprintFromItems(cartDoc.items);
     const quoteExpiresAt = new Date(Date.now() + QUOTE_TTL_MS);
     const couponCodeUpper = couponCode ? String(couponCode).toUpperCase().trim() : '';
+    const referralCodeUpper = finalTotals.appliedReferral?.code || (referralCode ? String(referralCode).toUpperCase().trim() : '');
 
     if (isComparisonQuote) {
       return res.json({
@@ -331,11 +359,19 @@ exports.quoteCheckout = async (req, res) => {
         itemCount: cartDoc.items.length,
         itemsSubtotal: finalTotals.subtotal,
         promotionDiscount: finalTotals.discount,
+        loyaltyPointsRedeemed: finalTotals.loyaltyPointsRedeemed || 0,
+        loyaltyDiscount: finalTotals.loyaltyDiscount || 0,
+        loyaltyRedeemQuote: finalTotals.loyaltyRedeemQuote || null,
+        creditPointsRedeemed: finalTotals.creditPointsRedeemed || 0,
+        creditDiscount: finalTotals.creditDiscount || 0,
+        creditRedeemQuote: finalTotals.creditRedeemQuote || null,
         deliveryCharges: finalTotals.deliveryCharges,
         taxes: finalTotals.tax,
         amountPayable: finalTotals.totalAmount,
         includesShippingAndHandling: true,
-        couponApplied: finalTotals.appliedCouponCode
+        couponApplied: finalTotals.appliedCouponCode,
+        referralApplied: finalTotals.appliedReferral?.code || null,
+        badgeOfferApplied: finalTotals.appliedBadgeOffer || null
       });
     }
 
@@ -379,6 +415,14 @@ exports.quoteCheckout = async (req, res) => {
       addressId,
       postalCode: pin,
       couponCodeUpper,
+      referralCodeUpper,
+      appliedReferral: finalTotals.appliedReferral || undefined,
+      badgeOfferId: finalTotals.appliedBadgeOffer?.offerId || null,
+      appliedBadgeOffer: finalTotals.appliedBadgeOffer || undefined,
+      loyaltyPointsRedeemed: finalTotals.loyaltyPointsRedeemed || 0,
+      loyaltyDiscount: finalTotals.loyaltyDiscount || 0,
+      creditPointsRedeemed: finalTotals.creditPointsRedeemed || 0,
+      creditDiscount: finalTotals.creditDiscount || 0,
       cartFingerprint: fp,
       userType: finalUserType,
       itemCount: cartDoc.items.length,
@@ -443,11 +487,19 @@ exports.quoteCheckout = async (req, res) => {
       itemCount: cartDoc.items.length,
       itemsSubtotal: finalTotals.subtotal,
       promotionDiscount: finalTotals.discount,
+      loyaltyPointsRedeemed: finalTotals.loyaltyPointsRedeemed || 0,
+      loyaltyDiscount: finalTotals.loyaltyDiscount || 0,
+      loyaltyRedeemQuote: finalTotals.loyaltyRedeemQuote || null,
+      creditPointsRedeemed: finalTotals.creditPointsRedeemed || 0,
+      creditDiscount: finalTotals.creditDiscount || 0,
+      creditRedeemQuote: finalTotals.creditRedeemQuote || null,
       deliveryCharges: finalTotals.deliveryCharges,
       taxes: finalTotals.tax,
       amountPayable: finalTotals.totalAmount,
       includesShippingAndHandling: true,
       couponApplied: finalTotals.appliedCouponCode,
+      referralApplied: finalTotals.appliedReferral?.code || null,
+      badgeOfferApplied: finalTotals.appliedBadgeOffer || null,
       quoteExpiresAt: quoteExpiresAt.toISOString(),
       cartFingerprint: fp,
       demoMockShipping: Boolean(allowDemoMockShipping(req))
@@ -607,6 +659,10 @@ exports.confirmCheckout = async (req, res) => {
     }
 
     const couponCode = quote.couponCodeUpper || null;
+    const referralCode = quote.referralCodeUpper || quote.appliedReferral?.code || null;
+    const badgeOfferId = quote.badgeOfferId ? String(quote.badgeOfferId) : null;
+    const loyaltyPointsToRedeem = Math.max(0, Math.floor(Number(quote.loyaltyPointsRedeemed || 0)));
+    const creditPointsToRedeem = Math.max(0, Math.floor(Number(quote.creditPointsRedeemed || 0)));
 
     let shiprocketPricingMode = 'online';
     if (normalizedPaymentMethod === 'cod') {
@@ -621,6 +677,11 @@ exports.confirmCheckout = async (req, res) => {
       finalUserType,
       storefront,
       couponCode,
+      referralCode,
+      badgeOfferId,
+      userId,
+      loyaltyPointsToRedeem,
+      creditPointsToRedeem,
       paymentMethodHint: normalizedPaymentMethod === 'cod' ? 'cod' : 'online',
       req: { body: { demoMockShipping: Boolean(quote.shippingMeta?.mock) } },
       shiprocketPricingMode,
@@ -644,6 +705,10 @@ exports.confirmCheckout = async (req, res) => {
     const mismatch =
       roundMoney2(quote.itemsSubtotal) !== roundMoney2(recomputed.subtotal) ||
       roundMoney2(quote.promotionDiscount) !== roundMoney2(recomputed.discount) ||
+      roundMoney2(quote.loyaltyDiscount || 0) !== roundMoney2(recomputed.loyaltyDiscount || 0) ||
+      Math.floor(Number(quote.loyaltyPointsRedeemed || 0)) !== Math.floor(Number(recomputed.loyaltyPointsRedeemed || 0)) ||
+      roundMoney2(quote.creditDiscount || 0) !== roundMoney2(recomputed.creditDiscount || 0) ||
+      Math.floor(Number(quote.creditPointsRedeemed || 0)) !== Math.floor(Number(recomputed.creditPointsRedeemed || 0)) ||
       roundMoney2(quote.deliveryCharges) !== roundMoney2(recomputed.deliveryCharges) ||
       roundMoney2(quote.taxes) !== roundMoney2(recomputed.tax) ||
       roundMoney2(quote.amountPayable) !== roundMoney2(recomputed.totalAmount);
@@ -655,6 +720,10 @@ exports.confirmCheckout = async (req, res) => {
           latest: {
             itemsSubtotal: recomputed.subtotal,
             promotionDiscount: recomputed.discount,
+            loyaltyPointsRedeemed: recomputed.loyaltyPointsRedeemed || 0,
+            loyaltyDiscount: recomputed.loyaltyDiscount || 0,
+            creditPointsRedeemed: recomputed.creditPointsRedeemed || 0,
+            creditDiscount: recomputed.creditDiscount || 0,
             deliveryCharges: recomputed.deliveryCharges,
             taxes: recomputed.tax,
             amountPayable: recomputed.totalAmount,
@@ -698,6 +767,10 @@ exports.confirmCheckout = async (req, res) => {
         itemCount: cartDoc.items.length,
         itemsSubtotal: recomputed.subtotal,
         promotionDiscount: recomputed.discount,
+        loyaltyPointsRedeemed: recomputed.loyaltyPointsRedeemed || 0,
+        loyaltyDiscount: recomputed.loyaltyDiscount || 0,
+        creditPointsRedeemed: recomputed.creditPointsRedeemed || 0,
+        creditDiscount: recomputed.creditDiscount || 0,
         deliveryCharges: recomputed.deliveryCharges,
         taxes: recomputed.tax,
         amountPayable: recomputed.totalAmount
@@ -714,6 +787,10 @@ exports.confirmCheckout = async (req, res) => {
               ? (isAdvanceBalanceCod ? 'cod' : 'online')
               : undefined,
           couponCode: quote.couponCodeUpper || undefined,
+          referralCode: quote.referralCodeUpper || quote.appliedReferral?.code || undefined,
+          badgeOfferId: quote.badgeOfferId ? String(quote.badgeOfferId) : undefined,
+          loyaltyPointsToRedeem: quote.loyaltyPointsRedeemed || undefined,
+          creditPointsToRedeem: quote.creditPointsRedeemed || undefined,
           quoteId: String(quote._id)
         }
       }
