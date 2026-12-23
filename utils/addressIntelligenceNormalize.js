@@ -41,18 +41,57 @@ function normalizeCategory(raw, scorePercent) {
   return 'junk';
 }
 
+function asObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+function pushCandidate(list, value) {
+  const obj = asObject(value);
+  if (obj) list.push(obj);
+}
+
+function pushShipments(list, shipments) {
+  if (Array.isArray(shipments)) {
+    for (const row of shipments) pushCandidate(list, row);
+    return;
+  }
+  pushCandidate(list, shipments);
+}
+
+function firstPresent(candidates, keys) {
+  for (const candidate of candidates) {
+    for (const key of keys) {
+      const value = candidate[key];
+      if (value !== undefined && value !== null && value !== '') return value;
+    }
+  }
+  return null;
+}
+
 /**
  * Extract address intelligence fields from Shiprocket orders/show root.
+ * Looks at the order root, nested `data`, and shipment objects because
+ * live payloads are not always shaped the same way.
  * @param {object} root
  */
 function extractAddressIntelligenceFromShowRoot(root) {
   if (!root || typeof root !== 'object') return null;
-  const d = root.data && typeof root.data === 'object' && !Array.isArray(root.data) ? root.data : root;
+
+  const candidates = [];
+  pushCandidate(candidates, root);
+  pushCandidate(candidates, root.data);
+  pushCandidate(candidates, root.order);
+  if (asObject(root.data)) {
+    pushCandidate(candidates, root.data.order);
+    pushShipments(candidates, root.data.shipments);
+  }
+  pushShipments(candidates, root.shipments);
+
   return {
-    address_score: d.address_score ?? d.addressScore ?? null,
-    address_category: d.address_category ?? d.addressCategory ?? null,
-    address_risk: d.address_risk ?? d.addressRisk ?? null,
-    rto_risk: d.rto_risk ?? d.rtoRisk ?? null
+    address_score: firstPresent(candidates, ['address_score', 'addressScore']),
+    address_category: firstPresent(candidates, ['address_category', 'addressCategory']),
+    address_risk: firstPresent(candidates, ['address_risk', 'addressRisk']),
+    rto_risk: firstPresent(candidates, ['rto_risk', 'rtoRisk'])
   };
 }
 

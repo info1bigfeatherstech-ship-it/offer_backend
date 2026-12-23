@@ -14,6 +14,9 @@ const logger = require('../../utils/logger');
 const DEFAULT_DURATION_MONTHS = 12;
 const DEFAULT_MIN_ORDERS_PER_MONTH = 0; // 0 = feature disabled
 const DEFAULT_EXPIRY_WARNING_DAYS = 0; // 0 = feature disabled
+/** Min-order reminders start only after this many days from first activation. */
+const MIN_ORDERS_GRACE_DAYS = 7;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const DROPSHIP_STOREFRONT = 'dropship';
 
 let cachedTransporter = null;
@@ -74,6 +77,40 @@ function daysUntil(date) {
   const t = new Date(date).getTime();
   if (!Number.isFinite(t)) return null;
   return Math.ceil((t - Date.now()) / (24 * 60 * 60 * 1000));
+}
+
+function parseValidDate(value) {
+  if (value == null || value === '') return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
+/**
+ * Clock for the min-order grace window.
+ * Prefer first activation (`subscriptionStartedAt`). Renewal does not reset it.
+ * Fall back to document `createdAt` only when activation time is missing.
+ */
+function minOrdersGraceAnchor(account) {
+  return (
+    parseValidDate(account?.subscriptionStartedAt) ||
+    parseValidDate(account?.createdAt) ||
+    null
+  );
+}
+
+/**
+ * True while a partner is still inside the 7-day post-activation grace.
+ * Missing/invalid dates do not grant grace, so legacy partners stay on the monthly check.
+ * Future timestamps (clock skew) stay inside grace.
+ */
+function isWithinMinOrdersGrace(account, now = new Date()) {
+  const startedAt = minOrdersGraceAnchor(account);
+  if (!startedAt) return false;
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  if (!Number.isFinite(nowMs)) return false;
+  const elapsed = nowMs - startedAt.getTime();
+  if (elapsed < 0) return true;
+  return elapsed < MIN_ORDERS_GRACE_DAYS * MS_PER_DAY;
 }
 
 function currentMonthKey(now = new Date()) {
@@ -196,7 +233,9 @@ async function buildSubscriptionWarnings(account, settingsDoc, opts = {}) {
     }
   }
 
-  if (minOrders > 0) {
+  // New partners get 7 days after activation before min-order reminders apply.
+  // Expiry warnings are independent and still run during this window.
+  if (minOrders > 0 && !isWithinMinOrdersGrace(account)) {
     const ordersThisMonth =
       opts.ordersThisMonth != null && Number.isFinite(Number(opts.ordersThisMonth))
         ? Math.max(0, Math.floor(Number(opts.ordersThisMonth)))
@@ -363,11 +402,13 @@ module.exports = {
   DEFAULT_DURATION_MONTHS,
   DEFAULT_MIN_ORDERS_PER_MONTH,
   DEFAULT_EXPIRY_WARNING_DAYS,
+  MIN_ORDERS_GRACE_DAYS,
   addMonths,
   durationMonthsFromSettings,
   minOrdersPerMonthFromSettings,
   expiryWarningDaysFromSettings,
   formatDurationLabel,
+  isWithinMinOrdersGrace,
   countPartnerOrdersThisMonth,
   countPartnerOrdersThisMonthByIds,
   buildSubscriptionWarnings,

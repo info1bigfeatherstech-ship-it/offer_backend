@@ -17,6 +17,7 @@ const tokenStore = require('../../config/tokenBlacklist');
 const { generateOTP, deliverOtpFor, getOtpExpiryMs } = require('../../services/otp.service');
 const logger = require('../../utils/logger');
 const policy = require('./dropshipSubscriptionPolicy.service');
+const dropshipperRegistrationEmail = require('./dropshipperRegistrationEmail.service');
 
 /** @deprecated Prefer settings.subscriptionDurationMonths; kept for older callers. */
 const SUBSCRIPTION_YEARS = 1;
@@ -30,10 +31,14 @@ const OPEN_REQUEST_STATUSES = ['pending_payment', 'pending_admin', 'pending_otp'
 const ACCESS_EXPIRES = () => process.env.ACCESS_TOKEN_EXPIRES || '15m';
 const REFRESH_EXPIRES = () => process.env.REFRESH_TOKEN_EXPIRES || '7d';
 
-function createError(statusCode, code, message) {
+function createError(statusCode, code, message, extra) {
   const err = new Error(message);
   err.statusCode = statusCode;
   err.code = code;
+  if (extra && typeof extra === 'object') {
+    if (extra.applicationNumber) err.applicationNumber = String(extra.applicationNumber);
+    if (extra.nextStep) err.nextStep = String(extra.nextStep);
+  }
   return err;
 }
 
@@ -51,6 +56,104 @@ function normalizePhone(value) {
   const digits = String(value || '').replace(/\D/g, '');
   if (digits.length < 10) return '';
   return digits.slice(-10);
+}
+
+const APPLICATION_NUMBER_PREFIX = 'OWB-DSR-';
+const APPLICATION_NUMBER_RE = /^OWB-DSR-\d{6}$/;
+const OBJECT_ID_RE = /^[a-fA-F0-9]{24}$/;
+
+function isObjectIdString(value) {
+  return OBJECT_ID_RE.test(String(value || '').trim());
+}
+
+function normalizeApplicationNumber(value) {
+  const compact = String(value || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s_]/g, '');
+  if (!compact) return '';
+  let match = compact.match(/^(?:OWB-?)?DSR-?(\d{6})$/);
+  if (!match) match = compact.match(/^(\d{6})$/);
+  if (!match) return '';
+  return `${APPLICATION_NUMBER_PREFIX}${match[1]}`;
+}
+
+function randomApplicationDigits() {
+  return String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+}
+
+async function allocateApplicationNumber() {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const candidate = `${APPLICATION_NUMBER_PREFIX}${randomApplicationDigits()}`;
+    const taken = await DropshipperRegistrationRequest.exists({ applicationNumber: candidate });
+    if (!taken) return candidate;
+  }
+  throw createError(503, 'APPLICATION_NUMBER_FAILED', 'Could not allocate an application number. Please try again.');
+}
+
+async function ensureApplicationNumber(doc) {
+  if (!doc) return '';
+  const current = String(doc.applicationNumber || '').trim().toUpperCase();
+  if (APPLICATION_NUMBER_RE.test(current)) {
+    doc.applicationNumber = current;
+    return current;
+  }
+
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const candidate = await allocateApplicationNumber();
+    try {
+      const updated = await DropshipperRegistrationRequest.findOneAndUpdate(
+        {
+          _id: doc._id,
+          $or: [
+            { applicationNumber: { $exists: false } },
+            { applicationNumber: null },
+            { applicationNumber: '' }
+          ]
+        },
+        { $set: { applicationNumber: candidate } },
+        { new: true }
+      );
+      if (updated?.applicationNumber) {
+        doc.applicationNumber = updated.applicationNumber;
+        return updated.applicationNumber;
+      }
+      const fresh = await DropshipperRegistrationRequest.findById(doc._id).select('applicationNumber').lean();
+      if (fresh?.applicationNumber) {
+        doc.applicationNumber = fresh.applicationNumber;
+        return fresh.applicationNumber;
+      }
+    } catch (err) {
+      if (err?.code !== 11000) throw err;
+    }
+  }
+  throw createError(503, 'APPLICATION_NUMBER_FAILED', 'Could not allocate an application number. Please try again.');
+}
+
+async function findRegistrationByPublicRef(ref, { lean = false } = {}) {
+  const raw = String(ref || '').trim();
+  if (!raw) return null;
+
+  let query = null;
+  if (isObjectIdString(raw)) {
+    query = DropshipperRegistrationRequest.findById(raw);
+  } else {
+    const applicationNumber = normalizeApplicationNumber(raw);
+    if (!applicationNumber) return null;
+    query = DropshipperRegistrationRequest.findOne({ applicationNumber });
+  }
+
+  const doc = lean ? await query.lean() : await query;
+  if (!doc) return null;
+  await ensureApplicationNumber(doc);
+  return doc;
+}
+
+function publicRequestRef(doc) {
+  return {
+    id: String(doc._id),
+    applicationNumber: String(doc.applicationNumber || '')
+  };
 }
 
 function parseBool(value) {
@@ -160,7 +263,9 @@ function nextStepFor(status) {
 function statusMessage(status) {
   if (status === 'pending_payment') return 'Complete the subscription payment to submit your application.';
   if (status === 'pending_admin') return 'Payment received. Your application is pending admin approval.';
-  if (status === 'pending_otp') return 'Approved. Verify the OTP sent to your email and create a password.';
+  if (status === 'pending_otp') {
+    return 'Approved. Open the activate page, request an OTP, then create a password.';
+  }
   if (status === 'rejected') return 'This application was rejected.';
   if (status === 'active') return 'Account is active. Please login.';
   if (status === 'expired') return 'Subscription expired. Login and renew to continue.';
@@ -172,6 +277,7 @@ function serializePublicStatus(doc) {
   const payment = doc.payment || {};
   return {
     id: String(doc._id),
+    applicationNumber: String(doc.applicationNumber || ''),
     fullName: doc.fullName,
     email: doc.email,
     phone: doc.phone,
@@ -247,6 +353,7 @@ function serializeAdminRequest(doc) {
   if (!doc) return null;
   return {
     id: String(doc._id),
+    applicationNumber: String(doc.applicationNumber || ''),
     fullName: doc.fullName,
     email: doc.email,
     phone: doc.phone,
@@ -378,13 +485,15 @@ async function assertCanRegister(applicant) {
       throw createError(
         409,
         'AWAITING_ACTIVATION',
-        'Your application is approved. Activate with OTP instead of registering again.'
+        'Your application is approved. Activate with OTP instead of registering again.',
+        { nextStep: 'otp_and_password' }
       );
     }
     throw createError(
       409,
       'ACCOUNT_ALREADY_EXISTS',
-      'A dropshipper account already exists for this email or phone. Please login.'
+      'A dropshipper account already exists for this email or phone. Please login.',
+      { nextStep: 'login' }
     );
   }
 
@@ -394,14 +503,22 @@ async function assertCanRegister(applicant) {
     throw createError(
       409,
       'APPLICATION_PENDING',
-      'Your application is already pending admin approval.'
+      'Your application is already pending admin approval.',
+      {
+        applicationNumber: String(open.applicationNumber || ''),
+        nextStep: 'admin_approval'
+      }
     );
   }
   if (open && open.status === 'pending_otp') {
     throw createError(
       409,
       'AWAITING_ACTIVATION',
-      'Your application is approved. Activate with OTP instead of registering again.'
+      'Your application is approved. Activate with OTP instead of registering again.',
+      {
+        applicationNumber: String(open.applicationNumber || ''),
+        nextStep: 'otp_and_password'
+      }
     );
   }
   return open && open.status === 'pending_payment' ? open : null;
@@ -614,7 +731,20 @@ async function createRegistrationPayment({ body, files }) {
     razorpayPaymentId: null,
     paidAt: null
   };
-  await doc.save();
+  if (!APPLICATION_NUMBER_RE.test(String(doc.applicationNumber || '').toUpperCase())) {
+    doc.applicationNumber = await allocateApplicationNumber();
+  }
+  try {
+    await doc.save();
+  } catch (err) {
+    if (err?.code === 11000 && String(err?.message || '').includes('applicationNumber')) {
+      doc.applicationNumber = await allocateApplicationNumber();
+      await doc.save();
+    } else {
+      throw err;
+    }
+  }
+  await ensureApplicationNumber(doc);
 
   const { client, keyId } = getRazorpayClient();
   let order;
@@ -643,7 +773,8 @@ async function createRegistrationPayment({ body, files }) {
     success: true,
     message: 'Complete payment to submit your application.',
     requestId: String(doc._id),
-    request: { id: String(doc._id) },
+    applicationNumber: String(doc.applicationNumber || ''),
+    request: publicRequestRef(doc),
     amountInr: fee,
     subscriptionDurationMonths: months,
     subscriptionYears: yearsLabelFromMonths(months),
@@ -658,12 +789,12 @@ async function createRegistrationPayment({ body, files }) {
 }
 
 async function verifyRegistrationPayment(body) {
-  const requestId = String(body?.requestId || '').trim();
+  const requestId = String(body?.requestId || body?.applicationNumber || '').trim();
   const razorpayOrderId = String(body?.razorpay_order_id || '').trim();
   const razorpayPaymentId = String(body?.razorpay_payment_id || '').trim();
   const razorpaySignature = String(body?.razorpay_signature || '').trim();
 
-  if (!mongoose.Types.ObjectId.isValid(requestId)) {
+  if (!requestId) {
     throw createError(400, 'VALIDATION_ERROR', 'requestId is required');
   }
   if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
@@ -674,15 +805,26 @@ async function verifyRegistrationPayment(body) {
     );
   }
 
-  const doc = await DropshipperRegistrationRequest.findById(requestId);
+  const doc = await findRegistrationByPublicRef(requestId);
   if (!doc) throw createError(404, 'REQUEST_NOT_FOUND', 'Application not found');
 
   if (doc.payment?.status === 'paid' || ['pending_admin', 'pending_otp', 'active'].includes(doc.status)) {
+    if (doc.status === 'pending_admin' && doc.payment?.status === 'paid') {
+      try {
+        dropshipperRegistrationEmail.enqueueAdminPaidRequestEmail(doc._id);
+      } catch (err) {
+        logger.error('[dropshipperAuth] admin notify enqueue failed', {
+          requestId: String(doc._id),
+          message: err?.message
+        });
+      }
+    }
     return {
       success: true,
       alreadyPaid: true,
       message: 'Payment already verified. Your application is pending admin approval.',
-      request: { id: String(doc._id) }
+      request: publicRequestRef(doc),
+      applicationNumber: String(doc.applicationNumber || '')
     };
   }
   if (doc.status === 'rejected') {
@@ -710,24 +852,31 @@ async function verifyRegistrationPayment(body) {
   doc.markModified('payment');
   await doc.save();
 
+  try {
+    dropshipperRegistrationEmail.enqueueAdminPaidRequestEmail(doc._id);
+  } catch (err) {
+    logger.error('[dropshipperAuth] admin notify enqueue failed', {
+      requestId: String(doc._id),
+      message: err?.message
+    });
+  }
+
   return {
     success: true,
     message: 'Payment verified successfully. Your application is now pending admin approval.',
-    request: { id: String(doc._id), adminStatus: 'pending', status: doc.status }
+    applicationNumber: String(doc.applicationNumber || ''),
+    request: { ...publicRequestRef(doc), adminStatus: 'pending', status: doc.status }
   };
 }
 
 async function getRegistrationStatus(requestId, query) {
-  if (!mongoose.Types.ObjectId.isValid(String(requestId || ''))) {
-    throw createError(404, 'REQUEST_NOT_FOUND', 'Application not found');
-  }
   const email = normalizeEmail(query?.email);
   const phone = normalizePhone(query?.phone);
   if (!email && !phone) {
     throw createError(400, 'VALIDATION_ERROR', 'Email or phone is required');
   }
 
-  const doc = await DropshipperRegistrationRequest.findById(requestId).lean();
+  const doc = await findRegistrationByPublicRef(requestId, { lean: true });
   if (!doc) throw createError(404, 'REQUEST_NOT_FOUND', 'Application not found');
 
   const emailOk = email && doc.email === email;
@@ -803,13 +952,13 @@ async function approveRequest(requestId, { note, reviewerId }) {
     account = new Dropshipper(profile);
   } else {
     account.set(profile);
-    account.password = undefined;
-    account.activationOtpHash = undefined;
-    account.activationOtpExpiresAt = null;
-    account.activationOtpAttempts = 0;
-    account.activationOtpSentAt = null;
     account.refreshTokens = [];
   }
+  account.password = undefined;
+  account.activationOtpHash = null;
+  account.activationOtpExpiresAt = null;
+  account.activationOtpAttempts = 0;
+  account.activationOtpSentAt = null;
   try {
     await account.save();
   } catch (err) {
@@ -826,20 +975,21 @@ async function approveRequest(requestId, { note, reviewerId }) {
   request.reviewedAt = new Date();
   await request.save();
 
-  let otpSent = false;
   try {
-    await issueActivationOtp(account, { ignoreCooldown: true });
-    otpSent = true;
+    dropshipperRegistrationEmail.enqueueApplicantApprovedEmail({
+      requestId: request._id
+    });
   } catch (err) {
-    logger.error('[dropshipperAuth] OTP on approve failed', { message: err?.message, code: err?.code });
+    logger.error('[dropshipperAuth] approval mail enqueue failed', {
+      requestId: String(request._id),
+      message: err?.message
+    });
   }
 
   return {
     success: true,
-    message: otpSent
-      ? 'Application approved. Activation OTP sent to the applicant email.'
-      : 'Application approved. OTP could not be sent; the applicant can request it from the activate page.',
-    otpSent,
+    message:
+      'Application approved. An acceptance email with the activate link was sent to the applicant. OTP is generated only when they request it on the activate page.',
     request: serializeAdminRequest(request),
     account: serializeAdminAccount(account)
   };
@@ -915,7 +1065,8 @@ async function listRequests(query) {
       { fullName: { $regex: safe, $options: 'i' } },
       { email: { $regex: safe, $options: 'i' } },
       { phone: { $regex: safe, $options: 'i' } },
-      { businessName: { $regex: safe, $options: 'i' } }
+      { businessName: { $regex: safe, $options: 'i' } },
+      { applicationNumber: { $regex: safe, $options: 'i' } }
     ];
   }
 
@@ -923,6 +1074,19 @@ async function listRequests(query) {
     DropshipperRegistrationRequest.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
     DropshipperRegistrationRequest.countDocuments(filter)
   ]);
+
+  for (const row of rows) {
+    if (!APPLICATION_NUMBER_RE.test(String(row.applicationNumber || '').toUpperCase())) {
+      try {
+        await ensureApplicationNumber(row);
+      } catch (err) {
+        logger.error('[dropshipperAuth] application number backfill failed', {
+          requestId: String(row._id),
+          message: err?.message
+        });
+      }
+    }
+  }
 
   return {
     success: true,
@@ -937,10 +1101,7 @@ async function listRequests(query) {
 }
 
 async function getRequest(requestId) {
-  if (!mongoose.Types.ObjectId.isValid(String(requestId || ''))) {
-    throw createError(400, 'INVALID_ID', 'Invalid request id');
-  }
-  const doc = await DropshipperRegistrationRequest.findById(requestId).lean();
+  const doc = await findRegistrationByPublicRef(requestId, { lean: true });
   if (!doc) throw createError(404, 'REQUEST_NOT_FOUND', 'Application not found');
   return { success: true, request: serializeAdminRequest(doc) };
 }
@@ -1176,10 +1337,7 @@ async function deliverActivationEmail(account, otp) {
     return { emailed: true };
   } catch (err) {
     logger.error('[dropshipperAuth] activation email failed', { message: err?.message, code: err?.code });
-    if (isProduction()) {
-      throw createError(502, 'OTP_SEND_FAILED', 'Could not send activation OTP. Please try again.');
-    }
-    return { emailed: false };
+    throw createError(502, 'OTP_SEND_FAILED', 'Could not send activation OTP. Please try again.');
   }
 }
 
@@ -1213,20 +1371,28 @@ async function issueActivationOtp(account, { ignoreCooldown = false } = {}) {
   account.activationOtpSentAt = new Date();
   await account.save();
 
-  const delivery = await deliverActivationEmail(account, otp);
-  const payload = {
+  await deliverActivationEmail(account, otp);
+  return {
     success: true,
-    message: delivery.emailed
-      ? 'OTP sent to your registered email.'
-      : 'OTP generated. Email delivery is unavailable in this environment.'
+    message: 'OTP sent to your registered email.'
   };
-  if (!isProduction()) payload.debugOtp = otp;
-  return payload;
 }
 
 async function sendActivationOtp(body) {
   const account = await findAccountForActivation(body || {});
-  return issueActivationOtp(account);
+  const result = await issueActivationOtp(account);
+  try {
+    const requestId = account.registrationRequestId;
+    if (requestId) {
+      dropshipperRegistrationEmail.enqueueApplicantApprovedEmail({ requestId });
+    }
+  } catch (err) {
+    logger.error('[dropshipperAuth] approval mail retry enqueue failed', {
+      accountId: String(account._id),
+      message: err?.message
+    });
+  }
+  return result;
 }
 
 async function completeActivation(body) {

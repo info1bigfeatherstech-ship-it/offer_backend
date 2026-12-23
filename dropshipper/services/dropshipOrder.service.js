@@ -123,6 +123,22 @@ function normalizeDropshipRef(value) {
   return ref || null;
 }
 
+const DROPSHIP_CUSTOMER_EMAIL_RE =
+  /^[a-zA-Z0-9](?:[a-zA-Z0-9._%+-]{0,62}[a-zA-Z0-9])?@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z]{2,})+$/;
+
+function normalizeCustomerEmail(raw) {
+  const email = String(raw || '')
+    .trim()
+    .toLowerCase();
+  if (!email) {
+    throw createError(400, 'VALIDATION_ERROR', 'Customer email is required');
+  }
+  if (email.length > 120 || email.includes('..') || !DROPSHIP_CUSTOMER_EMAIL_RE.test(email)) {
+    throw createError(400, 'VALIDATION_ERROR', 'Customer email must be a valid email address');
+  }
+  return email;
+}
+
 function parseOptionalPackageOverride(pkg) {
   if (!pkg || typeof pkg !== 'object') return null;
   const weightKg = Number(pkg.weightKg ?? pkg.weight);
@@ -360,6 +376,8 @@ async function createDropshipOrder({ userId, dropshipperId, body }) {
     });
   }
 
+  const customerEmail = normalizeCustomerEmail(body?.customer?.email || body?.email);
+
   const evaluated = await resolveDropshipLines(items);
   const pkg =
     parseOptionalPackageOverride(body?.package) || {
@@ -483,11 +501,7 @@ async function createDropshipOrder({ userId, dropshipperId, body }) {
         dropshipperId: partnerId,
         customerPhone: addressCheck.data.phone,
         customerName: addressCheck.data.fullName,
-        customerEmail: String(
-          body?.customer?.email || body?.email || ''
-        )
-          .trim()
-          .toLowerCase() || null
+        customerEmail
       },
       shippingProvider: orderShippingProvider,
       inventoryHold,
@@ -553,7 +567,7 @@ async function createDropshipOrder({ userId, dropshipperId, body }) {
   // Soft CRM upsert after commit — never blocks Razorpay or rolls back the order
   if (order) {
     await dropshipCustomerService.maybeUpsertFromOrder(order, {
-      email: body?.customer?.email || body?.email
+      email: customerEmail
     });
   }
 

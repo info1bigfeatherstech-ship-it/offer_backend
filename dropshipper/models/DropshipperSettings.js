@@ -34,7 +34,7 @@ const dropshipperSettingsSchema = new mongoose.Schema(
       min: 1,
       max: 120
     },
-    /** 0 = disabled. When > 0, partners below this order count in the UTC month get warnings. */
+    /** 0 = disabled. When > 0, partners below this UTC-month order count get warnings after the 7-day activation grace. */
     minOrdersPerMonth: {
       type: Number,
       default: 0,

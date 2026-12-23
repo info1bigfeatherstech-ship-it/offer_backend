@@ -14,6 +14,14 @@ const REQUEST_STATUSES = [
 
 const dropshipperRegistrationRequestSchema = new mongoose.Schema(
   {
+    applicationNumber: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      unique: true,
+      sparse: true,
+      index: true
+    },
     fullName: { type: String, required: true, trim: true },
     email: { type: String, required: true, lowercase: true, trim: true, index: true },
     phone: { type: String, required: true, trim: true, index: true },
@@ -62,7 +70,12 @@ const dropshipperRegistrationRequestSchema = new mongoose.Schema(
       ref: 'Dropshipper',
       default: null,
       index: true
-    }
+    },
+
+    adminPaidRequestEmailSentAt: { type: Date, default: null },
+    adminPaidRequestEmailClaimedAt: { type: Date, default: null },
+    applicantApprovedEmailSentAt: { type: Date, default: null },
+    applicantApprovedEmailClaimedAt: { type: Date, default: null }
   },
   { timestamps: true }
 );

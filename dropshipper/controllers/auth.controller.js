@@ -25,11 +25,14 @@ function handleError(res, err) {
         : err?.message || 'Request failed'
     });
   }
-  return res.status(err.statusCode).json({
+  const payload = {
     success: false,
     code: err.code,
     message: err.message
-  });
+  };
+  if (err.applicationNumber) payload.applicationNumber = String(err.applicationNumber);
+  if (err.nextStep) payload.nextStep = String(err.nextStep);
+  return res.status(err.statusCode).json(payload);
 }
 
 function setDropshipRefreshCookie(req, res, refreshToken) {

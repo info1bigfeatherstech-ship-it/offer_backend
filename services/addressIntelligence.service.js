@@ -9,6 +9,7 @@
  * Therefore:
  * - Pre-Shiprocket (pending): deterministic local quality assessment (honest source label).
  * - Post-Shiprocket: prefer live/cached Shiprocket score from orders/show.
+ * - A failed/empty live refresh must never replace a known Shiprocket score with the local check.
  * - Optional env SHIPROCKET_SENSE_ADDRESS_SCORE_URL for future Sense product wiring.
  */
 
@@ -118,9 +119,61 @@ function computeLocalAddressQuality(addr) {
 /**
  * @param {object} input
  */
+function hasShiprocketAddressSignal(input) {
+  if (!input || typeof input !== 'object') return false;
+  const scorePercent = normalizeScorePercent(input.addressScore ?? input.address_score);
+  const category = String(input.addressCategory || input.address_category || '').trim();
+  const risk = String(input.addressRisk || input.address_risk || '').trim();
+  const rtoRisk = String(input.rtoRisk || input.rto_risk || '').trim();
+  return scorePercent != null || Boolean(category) || Boolean(risk) || Boolean(rtoRisk);
+}
+
+function pendingShiprocketAddressIntelligence() {
+  return {
+    source: 'shiprocket',
+    available: false,
+    scorePercent: null,
+    scoreRatio: null,
+    category: null,
+    categoryLabel: 'Shiprocket score unavailable',
+    risk: null,
+    rtoRisk: null,
+    reasons: [],
+    message: 'Shiprocket address score is not available yet. Click Refresh score to try again.',
+    syncedAt: null,
+    shiprocketSenseStandaloneAvailable: false
+  };
+}
+
+/**
+ * Prefer a live Shiprocket score when present. If the live payload is empty,
+ * keep the last cached Shiprocket score instead of dropping to the local check.
+ * @param {object|null} cachedView
+ * @param {object|null} liveInput
+ */
+function mergeShiprocketAddressIntelligence(cachedView, liveInput) {
+  const liveView = hasShiprocketAddressSignal(liveInput)
+    ? buildShiprocketAddressIntelligence(liveInput)
+    : null;
+
+  if (liveView && liveView.scorePercent != null) {
+    return { view: liveView, usedLive: true };
+  }
+  if (cachedView && cachedView.scorePercent != null) {
+    return { view: cachedView, usedLive: false };
+  }
+  if (liveView) {
+    return { view: liveView, usedLive: true };
+  }
+  return { view: cachedView || null, usedLive: false };
+}
+
+/**
+ * @param {object} input
+ */
 function buildShiprocketAddressIntelligence(input) {
   const scorePercent = normalizeScorePercent(input?.addressScore ?? input?.address_score);
-  if (scorePercent == null && !input?.addressCategory && !input?.address_category) {
+  if (!hasShiprocketAddressSignal(input)) {
     return null;
   }
   const category = normalizeCategory(
@@ -230,13 +283,14 @@ async function getAddressIntelligenceForOrder(orderId, options = {}) {
 
   let shiprocket = null;
   if (hasSr) {
-    shiprocket = buildShiprocketAddressIntelligence({
+    const cachedShiprocket = buildShiprocketAddressIntelligence({
       addressScore: si.addressScore,
       addressCategory: si.addressCategory,
       addressRisk: si.addressRisk,
       rtoRisk: si.rtoRisk,
       addressScoreSyncedAt: si.addressScoreSyncedAt
     });
+    shiprocket = cachedShiprocket;
 
     const shouldRefresh =
       options.refreshFromShiprocket === true || !shiprocket || shiprocket.scorePercent == null;
@@ -249,26 +303,29 @@ async function getAddressIntelligenceForOrder(orderId, options = {}) {
         });
         if (lookup.success && lookup.raw) {
           const extracted = extractAddressIntelligenceFromShowRoot(lookup.raw);
-          shiprocket = buildShiprocketAddressIntelligence({
+          const merged = mergeShiprocketAddressIntelligence(cachedShiprocket, {
             ...extracted,
             syncedAt: new Date().toISOString()
           });
-          if (shiprocket) {
-            await Order.updateOne(
-              { orderId: id },
-              {
-                $set: {
-                  'shipmentInfo.addressScore': shiprocket.scoreRatio,
-                  'shipmentInfo.addressCategory': shiprocket.category,
-                  'shipmentInfo.addressRisk': shiprocket.risk,
-                  'shipmentInfo.rtoRisk': shiprocket.rtoRisk,
-                  'shipmentInfo.addressScoreSyncedAt': new Date()
-                }
-              }
-            );
+          shiprocket = merged.view;
+          if (merged.usedLive && shiprocket && shiprocket.scorePercent != null) {
+            const $set = {
+              'shipmentInfo.addressScore': shiprocket.scoreRatio,
+              'shipmentInfo.addressCategory': shiprocket.category,
+              'shipmentInfo.addressScoreSyncedAt': new Date()
+            };
+            if (shiprocket.risk) $set['shipmentInfo.addressRisk'] = shiprocket.risk;
+            if (shiprocket.rtoRisk) $set['shipmentInfo.rtoRisk'] = shiprocket.rtoRisk;
+            await Order.updateOne({ orderId: id }, { $set });
           }
+        } else if (!cachedShiprocket) {
+          logger.warn('[addressIntelligence] Shiprocket show lookup missed score', {
+            orderId: id,
+            code: lookup?.code || null
+          });
         }
       } catch (err) {
+        shiprocket = cachedShiprocket;
         logger.warn('[addressIntelligence] refresh from Shiprocket failed', {
           orderId: id,
           message: err.message
@@ -278,7 +335,8 @@ async function getAddressIntelligenceForOrder(orderId, options = {}) {
   }
 
   const sense = !hasSr ? await tryOptionalSenseAddressScore(addr) : null;
-  const primary = shiprocket || sense || local;
+  // After a Shiprocket order exists, never present the local 100% check as the Valid Address %.
+  const primary = hasSr ? shiprocket || pendingShiprocketAddressIntelligence() : sense || local;
 
   return {
     orderId: id,
@@ -305,6 +363,9 @@ module.exports = {
   normalizeCategory,
   computeLocalAddressQuality,
   buildShiprocketAddressIntelligence,
+  hasShiprocketAddressSignal,
+  mergeShiprocketAddressIntelligence,
+  pendingShiprocketAddressIntelligence,
   extractAddressIntelligenceFromShowRoot,
   getAddressIntelligenceForOrder,
   tryOptionalSenseAddressScore
