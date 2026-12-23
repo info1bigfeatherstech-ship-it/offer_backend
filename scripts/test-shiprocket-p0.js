@@ -633,6 +633,44 @@ function testPartialCodShrinksAfterOosEdit() {
   assert.strictEqual(payload.total, 150);
 }
 
+function testForwardOrderResolveHelpers() {
+  const {
+    pickCurrentForwardOrderRow,
+    showPayloadMatchesChannel,
+    isCancelledForwardOrder
+  } = require('../utils/shiprocketForwardOrderResolve');
+
+  assert.strictEqual(
+    showPayloadMatchesChannel({ channel_order_id: 'OWB-ECOMM-1' }, 'OWB-ECOMM-1'),
+    true
+  );
+  assert.strictEqual(
+    showPayloadMatchesChannel({ data: { channel_order_id: 'OWB-ECOMM-1' } }, 'OWB-ECOMM-2'),
+    false
+  );
+  assert.strictEqual(isCancelledForwardOrder({ status: 'CANCELED', status_code: 5 }), true);
+  assert.strictEqual(isCancelledForwardOrder({ status: 'PICKUP SCHEDULED', status_code: 4 }), false);
+
+  const pickedLive = pickCurrentForwardOrderRow(
+    [
+      { id: 11, channel_order_id: 'OWB-ECOMM-1', status: 'CANCELED', status_code: 5 },
+      { id: 22, channel_order_id: 'OWB-ECOMM-1', status: 'NEW', status_code: 1 },
+      { id: 33, channel_order_id: 'OTHER', status: 'NEW', status_code: 1 }
+    ],
+    { channelOrderId: 'OWB-ECOMM-1', storedShiprocketOrderId: '11' }
+  );
+  assert.strictEqual(String(pickedLive.id), '22');
+
+  const pickedStored = pickCurrentForwardOrderRow(
+    [
+      { id: 44, channel_order_id: 'OWB-ECOMM-9', status: 'NEW', status_code: 1 },
+      { id: 55, channel_order_id: 'OWB-ECOMM-9', status: 'NEW', status_code: 1 }
+    ],
+    { channelOrderId: 'OWB-ECOMM-9', storedShiprocketOrderId: '44' }
+  );
+  assert.strictEqual(String(pickedStored.id), '44');
+}
+
 function run() {
   testPartialCodAdhocPayload();
   testPartialCodFinalizeResolvesWhenPartsCodCollectZero();
@@ -653,6 +691,7 @@ function run() {
   testPickupAlreadyScheduledMessage();
   testParsePickupDateFromScheduleResponse();
   testParseNumericShiprocketOrderId();
+  testForwardOrderResolveHelpers();
   testShippingLabelVsInvoiceUrl();
   testExtractPickupDateDeep();
   testPickupDateIgnoredWhenOnlyRequestField();

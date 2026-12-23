@@ -9,6 +9,28 @@ const Product = require('../models/Product');
 const logger = require('./logger');
 const pickupCalendarUtil = require('./shiprocketPickupCalendar');
 const { sanitizeCourierConsigneeName } = require('./addressValidation');
+const {
+  isNumericShiprocketOrderId,
+  readForwardOrderIdentity,
+  showPayloadMatchesChannel,
+  isCancelledForwardOrder,
+  listRowsFromOrdersPayload,
+  pickCurrentForwardOrderRow,
+  readListRowOrderId
+} = require('./shiprocketForwardOrderResolve');
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function retryAfterMs(err) {
+  const raw = err?.response?.headers?.['retry-after'] ?? err?.response?.headers?.['Retry-After'];
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(5000, Math.round(seconds * 1000));
+  }
+  return 800;
+}
 
 const DEFAULT_BASE = 'https://apiv2.shiprocket.in/v1';
 const PICKUP_PREFS_CACHE_MS = 60 * 60 * 1000;
@@ -121,7 +143,7 @@ class ShiprocketService {
     return this.authPromise;
   }
 
-  async requestWithAuth(config, { retryOn401 = true } = {}) {
+  async requestWithAuth(config, { retryOn401 = true, retryOn429 = true } = {}) {
     const token = await this.getAuthToken();
     if (!token) return null;
 
@@ -153,6 +175,10 @@ class ShiprocketService {
           }
         });
         return data;
+      }
+      if (retryOn429 && status === 429) {
+        await sleep(retryAfterMs(err));
+        return this.requestWithAuth(config, { retryOn401, retryOn429: false });
       }
       throw err;
     }
@@ -2327,68 +2353,183 @@ class ShiprocketService {
   }
 
   /**
+   * GET /external/orders/show/{id} and accept only a payload that belongs to this channel order.
+   * @returns {Promise<{ success: true, snapshot: object, raw: object, resolvedVia: string, lookupId: string }|null>}
+   */
+  async showForwardOrderByLookupId(lookupId, { channelOrderId, resolvedVia }) {
+    const id = lookupId != null ? String(lookupId).trim() : '';
+    if (!id) return null;
+    try {
+      const data = await this.requestWithAuth({
+        method: 'get',
+        url: `${this.baseURL}/external/orders/show/${encodeURIComponent(id)}`,
+        timeout: 20000
+      });
+      if (!data) return null;
+      const root = ShiprocketService.normalizeForwardOrderRoot(data);
+      const snapshot = ShiprocketService.extractForwardOrderSnapshot(root);
+      if (!snapshot) return null;
+      if (!(snapshot.shiprocketOrderId || snapshot.shipmentId || snapshot.providerStatus)) {
+        return null;
+      }
+      if (!showPayloadMatchesChannel(root, channelOrderId)) {
+        logger.warn('[Shiprocket] orders/show payload channel mismatch; ignoring lookup', {
+          lookupId: id,
+          expectedChannelOrderId: channelOrderId || null,
+          payloadChannelOrderId: readForwardOrderIdentity(root).channelOrderId || null
+        });
+        return null;
+      }
+      return {
+        success: true,
+        snapshot,
+        raw: root,
+        resolvedVia,
+        lookupId: id
+      };
+    } catch (err) {
+      logger.warn('[Shiprocket] fetchForwardOrderSnapshot show failed', {
+        id,
+        status: err.response?.status,
+        message: err?.message
+      });
+      return null;
+    }
+  }
+
+  /**
+   * Official Shiprocket orders list lookup by exact channel_order_id.
+   * Filter is preferred; search is the fallback. Fuzzy rows are discarded.
+   */
+  async listForwardOrdersByChannelOrderId(channelOrderId) {
+    const channel = channelOrderId != null ? String(channelOrderId).trim() : '';
+    if (!channel) return [];
+
+    const queries = [
+      { filter_by: 'channel_order_id', filter: channel, per_page: 50 },
+      { search: channel, per_page: 50 }
+    ];
+
+    for (const query of queries) {
+      try {
+        const params = new URLSearchParams();
+        for (const [key, value] of Object.entries(query)) {
+          params.set(key, String(value));
+        }
+        const data = await this.requestWithAuth({
+          method: 'get',
+          url: `${this.baseURL}/external/orders?${params.toString()}`,
+          timeout: 20000
+        });
+        const rows = listRowsFromOrdersPayload(data);
+        const picked = pickCurrentForwardOrderRow(rows, { channelOrderId: channel });
+        if (picked) return rows;
+      } catch (err) {
+        logger.warn('[Shiprocket] channel order list lookup failed', {
+          channelOrderId: channel,
+          query,
+          status: err.response?.status,
+          message: err?.message
+        });
+      }
+    }
+    return [];
+  }
+
+  /**
    * GET /external/orders/show/{id} — full forward-order snapshot for DB sync.
+   * Resolves the current live order: stored numeric id, then channel list, then channel show.
    * @returns {Promise<{ success: boolean, snapshot?: object, code?: string, message?: string }>}
    */
   async fetchForwardOrderSnapshot({ shiprocketOrderId, channelOrderId }) {
     if (!this.enabled) {
       return { success: false, code: 'SHIPROCKET_DISABLED', message: 'Shiprocket is disabled' };
     }
-    // Prefer channel order id first — numeric Shiprocket order ids can go stale after
-    // cancel / NEW reset (panel search finds channel id, not the old numeric id).
-    const channel = channelOrderId != null ? String(channelOrderId).trim() : '';
-    const srId = shiprocketOrderId != null ? String(shiprocketOrderId).trim() : '';
-    const ids = [];
-    if (channel) ids.push(channel);
-    if (srId && srId !== channel) ids.push(srId);
 
-    let lastErr = null;
-    for (const id of ids) {
-      try {
-        const data = await this.requestWithAuth({
-          method: 'get',
-          url: `${this.baseURL}/external/orders/show/${encodeURIComponent(id)}`,
-          timeout: 20000
+    const channel = channelOrderId != null ? String(channelOrderId).trim() : '';
+    const storedSrId = shiprocketOrderId != null ? String(shiprocketOrderId).trim() : '';
+    const storedNumericId = isNumericShiprocketOrderId(storedSrId) ? storedSrId : '';
+
+    if (storedNumericId) {
+      const storedShow = await this.showForwardOrderByLookupId(storedNumericId, {
+        channelOrderId: channel,
+        resolvedVia: 'shiprocket_order_id'
+      });
+      if (storedShow) {
+        const storedCancelled = isCancelledForwardOrder({
+          status: storedShow.snapshot?.providerStatus || storedShow.raw?.status,
+          status_code: storedShow.snapshot?.statusCode ?? storedShow.raw?.status_code
         });
-        if (!data) continue;
-        const root = ShiprocketService.normalizeForwardOrderRoot(data);
-        const snapshot = ShiprocketService.extractForwardOrderSnapshot(root);
-        if (!snapshot) continue;
-        if (snapshot.shiprocketOrderId || snapshot.shipmentId || snapshot.providerStatus) {
-          const resolvedVia = id === channel ? 'channel_order_id' : 'shiprocket_order_id';
-          if (resolvedVia === 'channel_order_id' && srId && snapshot.shiprocketOrderId) {
-            const snapSr = String(snapshot.shiprocketOrderId).trim();
-            if (snapSr && snapSr !== srId) {
-              logger.info('[Shiprocket] forward lookup via channel id; refreshing stale shiprocketOrderId', {
-                channelOrderId: channel,
-                staleShiprocketOrderId: srId,
-                freshShiprocketOrderId: snapSr
-              });
-            }
-          }
-          return {
-            success: true,
-            snapshot,
-            raw: root,
-            resolvedVia,
-            lookupId: id
-          };
+        if (!storedCancelled || !channel) {
+          return storedShow;
         }
-      } catch (err) {
-        lastErr = err;
-        logger.warn('[Shiprocket] fetchForwardOrderSnapshot show failed', {
-          id,
-          status: err.response?.status,
-          message: err?.message
+        const rows = await this.listForwardOrdersByChannelOrderId(channel);
+        const current = pickCurrentForwardOrderRow(rows, {
+          channelOrderId: channel,
+          storedShiprocketOrderId: storedNumericId
         });
+        const currentId = readListRowOrderId(current);
+        if (currentId && currentId !== storedNumericId && !isCancelledForwardOrder(current)) {
+          const freshShow = await this.showForwardOrderByLookupId(currentId, {
+            channelOrderId: channel,
+            resolvedVia: 'channel_order_list'
+          });
+          if (freshShow) {
+            logger.info('[Shiprocket] replaced cancelled shiprocketOrderId with live channel order', {
+              channelOrderId: channel,
+              staleShiprocketOrderId: storedNumericId,
+              freshShiprocketOrderId: currentId
+            });
+            return freshShow;
+          }
+        }
+        return storedShow;
       }
     }
+
+    if (channel) {
+      const rows = await this.listForwardOrdersByChannelOrderId(channel);
+      const current = pickCurrentForwardOrderRow(rows, {
+        channelOrderId: channel,
+        storedShiprocketOrderId: storedNumericId
+      });
+      const currentId = readListRowOrderId(current);
+      if (currentId && currentId !== storedNumericId) {
+        const listShow = await this.showForwardOrderByLookupId(currentId, {
+          channelOrderId: channel,
+          resolvedVia: 'channel_order_list'
+        });
+        if (listShow) {
+          if (storedNumericId && storedNumericId !== currentId) {
+            logger.info('[Shiprocket] resolved live shiprocketOrderId from channel list', {
+              channelOrderId: channel,
+              staleShiprocketOrderId: storedNumericId,
+              freshShiprocketOrderId: currentId
+            });
+          }
+          return listShow;
+        }
+      } else if (currentId && currentId === storedNumericId) {
+        const retryShow = await this.showForwardOrderByLookupId(currentId, {
+          channelOrderId: channel,
+          resolvedVia: 'channel_order_list'
+        });
+        if (retryShow) return retryShow;
+      }
+
+      const channelShow = await this.showForwardOrderByLookupId(channel, {
+        channelOrderId: channel,
+        resolvedVia: 'channel_order_id'
+      });
+      if (channelShow) return channelShow;
+    }
+
     return {
       success: false,
       code: 'FORWARD_ORDER_LOOKUP_FAILED',
       message:
-        'Could not load order details from Shiprocket. Confirm the channel order exists (custom order id), then Refresh. Stale Shiprocket numeric ids after cancel are ignored when the channel order is found.',
-      details: lastErr?.response?.data || null
+        'Could not load order details from Shiprocket. Confirm the channel order exists (custom order id), then Refresh. Stale Shiprocket numeric ids after cancel are ignored when the live channel order is found.',
+      details: null
     };
   }
 

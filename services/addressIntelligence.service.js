@@ -18,6 +18,7 @@ const axios = require('axios');
 const Order = require('../models/Order');
 const logger = require('../utils/logger');
 const ShiprocketService = require('../utils/shiprocket');
+const { isShiprocketOrder } = require('../constants/shippingProviders');
 const { validatePhysicalAddressForSave } = require('../utils/addressValidation');
 const {
   CATEGORY_LABELS,
@@ -174,8 +175,7 @@ function extractedHasScore(extracted) {
 
 /**
  * Live Shiprocket address score for one order.
- * Uses the existing channel-first show lookup, then the current numeric id only
- * when that payload is the same live order and the first payload had no score.
+ * Shared lookup resolves the current live numeric order; score is read from that payload.
  */
 async function fetchLiveShiprocketAddressExtract(order, shipmentInfo) {
   const channelOrderId = String(order?.orderId || '').trim();
@@ -191,37 +191,22 @@ async function fetchLiveShiprocketAddressExtract(order, shipmentInfo) {
     return { lookup, extracted };
   }
 
-  const resolvedSrId = String(lookup?.snapshot?.shiprocketOrderId || '').trim();
-  const tried = new Set(
-    [lookup?.lookupId]
-      .map((v) => String(v || '').trim())
-      .filter(Boolean)
-  );
-  const fallbackIds = [];
-  if (resolvedSrId && lookup?.lookupId !== resolvedSrId) fallbackIds.push(resolvedSrId);
-  if (channelOrderId && lookup?.lookupId !== channelOrderId) fallbackIds.push(channelOrderId);
-  if (!lookup.success) {
-    if (storedSrId && storedSrId !== resolvedSrId) fallbackIds.push(storedSrId);
-  }
-
-  for (const id of fallbackIds) {
-    if (!id || tried.has(id)) continue;
-    tried.add(id);
-    const alt = await ShiprocketService.fetchForwardOrderShowRoot(id);
-    if (!alt.success || !alt.raw) continue;
+  const resolvedSrId = String(lookup?.snapshot?.shiprocketOrderId || storedSrId || '').trim();
+  if (resolvedSrId && lookup?.lookupId !== resolvedSrId) {
+    const alt = await ShiprocketService.fetchForwardOrderShowRoot(resolvedSrId);
     if (
-      !isSameForwardOrder(alt.raw, {
+      alt.success &&
+      alt.raw &&
+      isSameForwardOrder(alt.raw, {
         channelOrderId,
-        shiprocketOrderId: resolvedSrId || storedSrId
+        shiprocketOrderId: resolvedSrId
       })
     ) {
-      continue;
+      const altExtracted = extractAddressIntelligenceFromShowRoot(alt.raw);
+      if (extractedHasScore(altExtracted) || (!extracted && altExtracted)) {
+        extracted = altExtracted;
+      }
     }
-    const altExtracted = extractAddressIntelligenceFromShowRoot(alt.raw);
-    if (extractedHasScore(altExtracted) || (!extracted && altExtracted)) {
-      extracted = altExtracted;
-    }
-    if (extractedHasScore(extracted)) break;
   }
 
   return { lookup, extracted };
@@ -361,7 +346,8 @@ async function getAddressIntelligenceForOrder(orderId, options = {}) {
   const addr = order.addressSnapshot || {};
   const local = computeLocalAddressQuality(addr);
   const si = order.shipmentInfo || {};
-  const hasSr = Boolean(si.shiprocketOrderId || si.shipmentId);
+  const hasSr =
+    isShiprocketOrder(order) && Boolean(si.shiprocketOrderId || si.shipmentId || si.awbCode);
 
   let shiprocket = null;
   if (hasSr) {
@@ -380,6 +366,7 @@ async function getAddressIntelligenceForOrder(orderId, options = {}) {
     if (shouldRefresh && ShiprocketService.enabled) {
       try {
         const live = await fetchLiveShiprocketAddressExtract(order, si);
+        const resolvedSrId = String(live.lookup?.snapshot?.shiprocketOrderId || '').trim();
         if (live.extracted) {
           const merged = mergeShiprocketAddressIntelligence(cachedShiprocket, {
             ...live.extracted,
@@ -394,8 +381,21 @@ async function getAddressIntelligenceForOrder(orderId, options = {}) {
             };
             if (shiprocket.risk) $set['shipmentInfo.addressRisk'] = shiprocket.risk;
             if (shiprocket.rtoRisk) $set['shipmentInfo.rtoRisk'] = shiprocket.rtoRisk;
+            if (resolvedSrId && resolvedSrId !== String(si.shiprocketOrderId || '').trim()) {
+              $set['shipmentInfo.shiprocketOrderId'] = resolvedSrId;
+            }
             await Order.updateOne({ orderId: id }, { $set });
+          } else if (resolvedSrId && resolvedSrId !== String(si.shiprocketOrderId || '').trim()) {
+            await Order.updateOne(
+              { orderId: id },
+              { $set: { 'shipmentInfo.shiprocketOrderId': resolvedSrId } }
+            );
           }
+        } else if (resolvedSrId && resolvedSrId !== String(si.shiprocketOrderId || '').trim()) {
+          await Order.updateOne(
+            { orderId: id },
+            { $set: { 'shipmentInfo.shiprocketOrderId': resolvedSrId } }
+          );
         } else if (!cachedShiprocket) {
           logger.warn('[addressIntelligence] Shiprocket show lookup missed score', {
             orderId: id,
