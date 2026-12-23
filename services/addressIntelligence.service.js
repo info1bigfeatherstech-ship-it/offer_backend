@@ -7,9 +7,10 @@
  *   address_score (0–1), address_category (valid|ambiguous|…), address_risk, rto_risk.
  *
  * Therefore:
- * - Pre-Shiprocket (pending): deterministic local quality assessment (honest source label).
+ * - Admin Valid Address % is the Shiprocket / courier score only.
+ * - Pre-Shiprocket: no courier score yet.
  * - Post-Shiprocket: prefer live/cached Shiprocket score from orders/show.
- * - A failed/empty live refresh must never replace a known Shiprocket score with the local check.
+ * - A failed/empty live refresh must never replace a known Shiprocket score with a local check.
  * - Optional env SHIPROCKET_SENSE_ADDRESS_SCORE_URL for future Sense product wiring.
  */
 
@@ -128,7 +129,7 @@ function hasShiprocketAddressSignal(input) {
   return scorePercent != null || Boolean(category) || Boolean(risk) || Boolean(rtoRisk);
 }
 
-function pendingShiprocketAddressIntelligence() {
+function pendingShiprocketAddressIntelligence(message) {
   return {
     source: 'shiprocket',
     available: false,
@@ -139,10 +140,91 @@ function pendingShiprocketAddressIntelligence() {
     risk: null,
     rtoRisk: null,
     reasons: [],
-    message: 'Shiprocket address score is not available yet. Click Refresh score to try again.',
+    message:
+      message ||
+      'Shiprocket address score is not available yet. Click Refresh score to try again.',
     syncedAt: null,
     shiprocketSenseStandaloneAvailable: false
   };
+}
+
+function readShowOrderIdentity(raw) {
+  const root = raw && typeof raw === 'object' ? raw : {};
+  const nested = root.data && typeof root.data === 'object' && !Array.isArray(root.data) ? root.data : {};
+  return {
+    channelOrderId: String(
+      root.channel_order_id || root.channelOrderId || nested.channel_order_id || nested.channelOrderId || ''
+    ).trim(),
+    shiprocketOrderId: String(root.id || root.order_id || nested.id || nested.order_id || '').trim()
+  };
+}
+
+function isSameForwardOrder(raw, { channelOrderId, shiprocketOrderId }) {
+  const identity = readShowOrderIdentity(raw);
+  const channel = String(channelOrderId || '').trim();
+  const srId = String(shiprocketOrderId || '').trim();
+  if (channel && identity.channelOrderId) return identity.channelOrderId === channel;
+  if (srId && identity.shiprocketOrderId) return identity.shiprocketOrderId === srId;
+  return false;
+}
+
+function extractedHasScore(extracted) {
+  return normalizeScorePercent(extracted?.address_score ?? extracted?.addressScore) != null;
+}
+
+/**
+ * Live Shiprocket address score for one order.
+ * Uses the existing channel-first show lookup, then the current numeric id only
+ * when that payload is the same live order and the first payload had no score.
+ */
+async function fetchLiveShiprocketAddressExtract(order, shipmentInfo) {
+  const channelOrderId = String(order?.orderId || '').trim();
+  const storedSrId = String(shipmentInfo?.shiprocketOrderId || '').trim();
+  const lookup = await ShiprocketService.fetchForwardOrderSnapshot({
+    shiprocketOrderId: storedSrId,
+    channelOrderId
+  });
+
+  let extracted =
+    lookup.success && lookup.raw ? extractAddressIntelligenceFromShowRoot(lookup.raw) : null;
+  if (extractedHasScore(extracted)) {
+    return { lookup, extracted };
+  }
+
+  const resolvedSrId = String(lookup?.snapshot?.shiprocketOrderId || '').trim();
+  const tried = new Set(
+    [lookup?.lookupId]
+      .map((v) => String(v || '').trim())
+      .filter(Boolean)
+  );
+  const fallbackIds = [];
+  if (resolvedSrId && lookup?.lookupId !== resolvedSrId) fallbackIds.push(resolvedSrId);
+  if (channelOrderId && lookup?.lookupId !== channelOrderId) fallbackIds.push(channelOrderId);
+  if (!lookup.success) {
+    if (storedSrId && storedSrId !== resolvedSrId) fallbackIds.push(storedSrId);
+  }
+
+  for (const id of fallbackIds) {
+    if (!id || tried.has(id)) continue;
+    tried.add(id);
+    const alt = await ShiprocketService.fetchForwardOrderShowRoot(id);
+    if (!alt.success || !alt.raw) continue;
+    if (
+      !isSameForwardOrder(alt.raw, {
+        channelOrderId,
+        shiprocketOrderId: resolvedSrId || storedSrId
+      })
+    ) {
+      continue;
+    }
+    const altExtracted = extractAddressIntelligenceFromShowRoot(alt.raw);
+    if (extractedHasScore(altExtracted) || (!extracted && altExtracted)) {
+      extracted = altExtracted;
+    }
+    if (extractedHasScore(extracted)) break;
+  }
+
+  return { lookup, extracted };
 }
 
 /**
@@ -182,8 +264,8 @@ function buildShiprocketAddressIntelligence(input) {
   );
   return {
     source: 'shiprocket',
-    available: true,
-    scorePercent: scorePercent ?? 0,
+    available: scorePercent != null,
+    scorePercent,
     scoreRatio: scorePercent != null ? Number((scorePercent / 100).toFixed(2)) : null,
     category,
     categoryLabel: CATEGORY_LABELS[category] || CATEGORY_LABELS.needs_review,
@@ -297,14 +379,10 @@ async function getAddressIntelligenceForOrder(orderId, options = {}) {
 
     if (shouldRefresh && ShiprocketService.enabled) {
       try {
-        const lookup = await ShiprocketService.fetchForwardOrderSnapshot({
-          shiprocketOrderId: si.shiprocketOrderId,
-          channelOrderId: order.orderId
-        });
-        if (lookup.success && lookup.raw) {
-          const extracted = extractAddressIntelligenceFromShowRoot(lookup.raw);
+        const live = await fetchLiveShiprocketAddressExtract(order, si);
+        if (live.extracted) {
           const merged = mergeShiprocketAddressIntelligence(cachedShiprocket, {
-            ...extracted,
+            ...live.extracted,
             syncedAt: new Date().toISOString()
           });
           shiprocket = merged.view;
@@ -321,7 +399,7 @@ async function getAddressIntelligenceForOrder(orderId, options = {}) {
         } else if (!cachedShiprocket) {
           logger.warn('[addressIntelligence] Shiprocket show lookup missed score', {
             orderId: id,
-            code: lookup?.code || null
+            code: live.lookup?.code || null
           });
         }
       } catch (err) {
@@ -335,8 +413,15 @@ async function getAddressIntelligenceForOrder(orderId, options = {}) {
   }
 
   const sense = !hasSr ? await tryOptionalSenseAddressScore(addr) : null;
-  // After a Shiprocket order exists, never present the local 100% check as the Valid Address %.
-  const primary = hasSr ? shiprocket || pendingShiprocketAddressIntelligence() : sense || local;
+  // Admin Valid Address % is courier/Shiprocket only. Never present the local check as primary.
+  const shiprocketPrimary =
+    shiprocket && shiprocket.scorePercent != null ? shiprocket : null;
+  const primary = hasSr
+    ? shiprocketPrimary || pendingShiprocketAddressIntelligence()
+    : sense ||
+      pendingShiprocketAddressIntelligence(
+        'Shiprocket address score appears after this order is created on Shiprocket.'
+      );
 
   return {
     orderId: id,
@@ -366,6 +451,7 @@ module.exports = {
   hasShiprocketAddressSignal,
   mergeShiprocketAddressIntelligence,
   pendingShiprocketAddressIntelligence,
+  fetchLiveShiprocketAddressExtract,
   extractAddressIntelligenceFromShowRoot,
   getAddressIntelligenceForOrder,
   tryOptionalSenseAddressScore

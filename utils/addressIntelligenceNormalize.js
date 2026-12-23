@@ -16,7 +16,9 @@ const CATEGORY_LABELS = Object.freeze({
  */
 function normalizeScorePercent(raw) {
   if (raw === undefined || raw === null || raw === '') return null;
-  const n = Number(raw);
+  const cleaned = typeof raw === 'string' ? raw.replace(/%/g, '').trim() : raw;
+  if (cleaned === '') return null;
+  const n = Number(cleaned);
   if (!Number.isFinite(n) || n < 0) return null;
   if (n <= 1) return Math.round(n * 100);
   if (n <= 100) return Math.round(n);
@@ -45,17 +47,41 @@ function asObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
+function parseObjectish(value) {
+  const obj = asObject(value);
+  if (obj) return obj;
+  if (typeof value !== 'string') return null;
+  const s = value.trim();
+  if (!s.startsWith('{')) return null;
+  try {
+    return asObject(JSON.parse(s));
+  } catch (_) {
+    return null;
+  }
+}
+
 function pushCandidate(list, value) {
   const obj = asObject(value);
   if (obj) list.push(obj);
 }
 
-function pushShipments(list, shipments) {
-  if (Array.isArray(shipments)) {
-    for (const row of shipments) pushCandidate(list, row);
+function pushObjectOrArray(list, value) {
+  if (Array.isArray(value)) {
+    for (const row of value) pushCandidate(list, row);
     return;
   }
-  pushCandidate(list, shipments);
+  pushCandidate(list, value);
+}
+
+function pushShipments(list, shipments) {
+  pushObjectOrArray(list, shipments);
+}
+
+function pushExtraInfo(list, value) {
+  const obj = asObject(value);
+  if (!obj) return;
+  const extra = parseObjectish(obj.extra_info ?? obj.extraInfo);
+  if (extra) list.push(extra);
 }
 
 function firstPresent(candidates, keys) {
@@ -70,22 +96,36 @@ function firstPresent(candidates, keys) {
 
 /**
  * Extract address intelligence fields from Shiprocket orders/show root.
- * Looks at the order root, nested `data`, and shipment objects because
- * live payloads are not always shaped the same way.
+ * Looks at the order root, nested `data`, shipment objects, and `extra_info`
+ * because live payloads are not always shaped the same way.
  * @param {object} root
  */
 function extractAddressIntelligenceFromShowRoot(root) {
   if (!root || typeof root !== 'object') return null;
 
-  const candidates = [];
-  pushCandidate(candidates, root);
-  pushCandidate(candidates, root.data);
-  pushCandidate(candidates, root.order);
+  const bases = [];
+  pushCandidate(bases, root);
+  pushObjectOrArray(bases, root.data);
+  pushCandidate(bases, root.order);
   if (asObject(root.data)) {
-    pushCandidate(candidates, root.data.order);
-    pushShipments(candidates, root.data.shipments);
+    pushCandidate(bases, root.data.order);
+    pushShipments(bases, root.data.shipments);
   }
-  pushShipments(candidates, root.shipments);
+  if (Array.isArray(root.data)) {
+    for (const row of root.data) {
+      const obj = asObject(row);
+      if (!obj) continue;
+      pushCandidate(bases, obj.order);
+      pushShipments(bases, obj.shipments);
+    }
+  }
+  pushShipments(bases, root.shipments);
+
+  const candidates = [];
+  for (const base of bases) {
+    candidates.push(base);
+    pushExtraInfo(candidates, base);
+  }
 
   return {
     address_score: firstPresent(candidates, ['address_score', 'addressScore']),

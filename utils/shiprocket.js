@@ -2392,6 +2392,48 @@ class ShiprocketService {
     };
   }
 
+  /**
+   * Raw GET /external/orders/show/{id} root. Used when the first lookup found the
+   * order but address-score fields were missing from that payload.
+   * @param {string|number} orderLookupId
+   */
+  async fetchForwardOrderShowRoot(orderLookupId) {
+    if (!this.enabled) {
+      return { success: false, raw: null, code: 'SHIPROCKET_DISABLED' };
+    }
+    const id = orderLookupId != null ? String(orderLookupId).trim() : '';
+    if (!id) {
+      return { success: false, raw: null, code: 'ORDER_LOOKUP_ID_REQUIRED' };
+    }
+    try {
+      const data = await this.requestWithAuth({
+        method: 'get',
+        url: `${this.baseURL}/external/orders/show/${encodeURIComponent(id)}`,
+        timeout: 20000
+      });
+      if (!data) {
+        return { success: false, raw: null, code: 'SHIPROCKET_AUTH_FAILED' };
+      }
+      const root = ShiprocketService.normalizeForwardOrderRoot(data);
+      if (!root) {
+        return { success: false, raw: null, code: 'EMPTY_SHOW_PAYLOAD' };
+      }
+      return { success: true, raw: root, lookupId: id };
+    } catch (err) {
+      logger.warn('[Shiprocket] fetchForwardOrderShowRoot failed', {
+        id,
+        status: err.response?.status,
+        message: err?.message
+      });
+      return {
+        success: false,
+        raw: null,
+        code: 'FORWARD_ORDER_SHOW_FAILED',
+        message: err?.message || 'Shiprocket orders/show failed'
+      };
+    }
+  }
+
   /** True when URL is Shiprocket tax invoice, not courier shipping label. */
   static isLikelyTaxInvoiceUrl(url) {
     const u = String(url || '').toLowerCase();
