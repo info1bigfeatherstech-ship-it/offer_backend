@@ -197,15 +197,6 @@ const getProducts = async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.max(1, parseInt(req.query.limit) || 12);
     const skip = (page - 1) * limit;
-    const allProducts = await Product.find({}).lean();
-
-console.table(
-  allProducts.map((p) => ({
-    name: p.name,
-    sale: p.variants?.[0]?.price?.sale,
-    base: p.variants?.[0]?.price?.base,
-  }))
-);
     // ✅ normalize tag (on_sale → on-sale)
     const normalizeTag = (tag) => tag.replace(/_/g, '-');
 
